@@ -245,6 +245,28 @@ def validate_public_url(value: str) -> str:
     return url
 
 
+def _require_dict(value: Any, what: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{what}: expected a dict")
+    return value
+
+
+def _field(fields: dict[str, Any], name: str, kind: type) -> Any:
+    value = fields.get(name)
+    if isinstance(value, bool) or not isinstance(value, kind):
+        raise ValueError(f"'{name}' must be {kind.__name__}")
+    return value
+
+
+def _optional_field(fields: dict[str, Any], name: str, kind: type | tuple[type, ...]) -> Any:
+    value = fields.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, kind):
+        raise ValueError(f"'{name}' has the wrong type")
+    return value
+
+
 def optional_str(value: Any) -> str | None:
     """Coerce provider data to ``str``; ``None`` and empty values become ``None``."""
     if value is None:
@@ -484,6 +506,17 @@ class ProviderAttempt:
             "status_code": self.status_code,
         }
 
+    @classmethod
+    def from_dict(cls, data: Any) -> ProviderAttempt:
+        """The reverse of :meth:`to_dict`. Raises ``ValueError`` on a malformed dict."""
+        fields = _require_dict(data, "attempt")
+        return cls(
+            provider=_field(fields, "provider", str),
+            error=_field(fields, "error", str),
+            message=_field(fields, "message", str),
+            status_code=_optional_field(fields, "status_code", int),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SearchResult:
@@ -510,6 +543,25 @@ class SearchResult:
             "source_engines": list(self.source_engines),
         }
 
+    @classmethod
+    def from_dict(cls, data: Any) -> SearchResult:
+        """The reverse of :meth:`to_dict`. Raises ``ValueError`` on a malformed dict."""
+        fields = _require_dict(data, "result")
+        engines = fields.get("source_engines") or []
+        if not isinstance(engines, list) or not all(isinstance(e, str) for e in engines):
+            raise ValueError("result: 'source_engines' must be a list of strings")
+        score = _optional_field(fields, "score", (int, float))
+        return cls(
+            title=_field(fields, "title", str),
+            url=_field(fields, "url", str),
+            snippet=_field(fields, "snippet", str),
+            provider=_field(fields, "provider", str),
+            score=None if score is None else float(score),
+            published_at=_optional_field(fields, "published_at", str),
+            raw_content=_optional_field(fields, "raw_content", str),
+            source_engines=tuple(engines),
+        )
+
 
 @dataclass(slots=True)
 class SearchResponse:
@@ -535,6 +587,36 @@ class SearchResponse:
             "attempts": [a.to_dict() for a in self.attempts],
             "results": [r.to_dict() for r in self.results],
         }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> SearchResponse:
+        """The reverse of :meth:`to_dict`, used by the disk cache.
+
+        The query goes through :class:`SearchQuery` again, so it is validated as a new one.
+
+        Raises:
+            ValueError: the dict does not describe a response.
+        """
+        fields = _require_dict(data, "response")
+        try:
+            query = SearchQuery(**_require_dict(fields.get("query"), "query"))
+        except TypeError as exc:
+            raise ValueError(f"query: {exc}") from None
+        results = fields.get("results")
+        attempts = fields.get("attempts") or []
+        if not isinstance(results, list) or not isinstance(attempts, list):
+            raise ValueError("response: 'results' and 'attempts' must be lists")
+        latency = _optional_field(fields, "latency_ms", (int, float))
+        return cls(
+            query=query,
+            provider=_field(fields, "provider", str),
+            results=[SearchResult.from_dict(item) for item in results],
+            answer=_optional_field(fields, "answer", str),
+            latency_ms=float(latency or 0.0),
+            request_id=_optional_field(fields, "request_id", str),
+            from_cache=bool(fields.get("from_cache", False)),
+            attempts=tuple(ProviderAttempt.from_dict(item) for item in attempts),
+        )
 
     def to_llm_context(
         self,

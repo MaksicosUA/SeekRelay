@@ -9,9 +9,10 @@ common status codes. Pass `**kwargs` on to `super().__init__()` so these setting
 
 1. Create `src/seekrelay/providers/<name>.py`.
 2. Set the class attributes `name` (unique, lower-case) and `supports_extract`.
-3. Validate configuration in `__init__` and raise `ConfigurationError` for missing keys.
-   Send every request through `self._send()`: it applies the timeout, the size limit and
-   the concurrency cap.
+3. Validate configuration in `__init__` and raise `ConfigurationError` for missing keys,
+   before calling `super().__init__()` so that no HTTP client is left open. Check a base
+   URL that a key is sent to with `require_https(base_url, "Name")`. Send every request
+   through `self._send()`: it applies the timeout, the size limit and the concurrency cap.
 4. Implement `search()`; implement `extract()` if the API can fetch page content.
 5. Map every `SearchQuery` field the API supports. For fields it cannot express:
    apply them client-side (`query.allows_url(url)` for domain filters) or log at DEBUG
@@ -20,77 +21,36 @@ common status codes. Pass `**kwargs` on to `super().__init__()` so these setting
    `super()._raise_for_status(response)`.
 7. Export it in `providers/__init__.py` and `seekrelay/__init__.py`; add env support
    in `config.py` if needed (and to `DEFAULT_PROVIDER_ORDER`).
-8. Add tests with `httpx.MockTransport` (see `tests/test_brave.py`): request mapping,
+8. Set the price list (below) if the default of one unit per request is wrong.
+9. Add tests with `httpx.MockTransport` (see `tests/test_exa.py`): request mapping,
    response mapping, each error code, empty results.
-9. Document parameter mapping, status codes and cost in `docs/PROVIDERS.md`.
+10. Document parameter mapping, status codes and cost in `docs/PROVIDERS.md`.
 
-## Skeleton: Exa (semantic search)
+## A small real example
 
-The endpoint and fields below are illustrative; check the provider's current API
-reference before shipping.
+[`providers/exa.py`](../src/seekrelay/providers/exa.py) is about 150 lines and shows the
+whole pattern: key and base URL checked before the HTTP client exists, a `build_payload()`
+that tests can call directly, native filters plus `query.allows_url()`, and nothing but
+the base class for status codes.
 
-```python
-from __future__ import annotations
+## Price list
 
-import time
-from typing import Any
+The relay adds up what successful calls cost, for `stats()` and for monthly quotas. Three
+methods tell it the price, in the provider's own units (credits, requests):
 
-from ..errors import ConfigurationError, ResponseFormatError
-from ..models import SearchQuery, SearchResponse, SearchResult
-from .base import SearchProvider
+| Method | Default | Override when |
+|---|---|---|
+| `search_credits(query)` | `1.0` per request | the price depends on the query (Tavily: `advanced` costs 2) or the provider is free (SearXNG: 0) |
+| `extract_credits(response, advanced=...)` | `1.0` per call | the price depends on the pages returned |
+| `fetch_usage()` | `None` | the API can report the used credits of the key; return a `ProviderUsage(used, limit)` and `sync_quotas()` raises the count to it |
 
-
-class ExaProvider(SearchProvider):
-    name = "exa"
-
-    def __init__(
-        self, api_key: str, *, base_url: str = "https://api.exa.ai", **kwargs: Any
-    ) -> None:
-        if not api_key:
-            raise ConfigurationError("Exa API key is empty")
-        super().__init__(**kwargs)
-        self._api_key = api_key
-        self._base_url = base_url.rstrip("/")
-
-    async def search(self, query: SearchQuery) -> SearchResponse:
-        started = time.perf_counter()
-        payload: dict[str, Any] = {"query": query.text, "numResults": query.max_results}
-        if query.include_domains:
-            payload["includeDomains"] = list(query.include_domains)
-        if query.exclude_domains:
-            payload["excludeDomains"] = list(query.exclude_domains)
-
-        response = await self._send(
-            "POST", f"{self._base_url}/search", json=payload, headers={"x-api-key": self._api_key}
-        )
-        data = self._json(response)
-        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-            raise ResponseFormatError(self.name, "'results' missing")
-
-        results = [
-            SearchResult(
-                title=str(item.get("title") or ""),
-                url=str(item["url"]),
-                snippet=str(item.get("text") or item.get("summary") or ""),
-                provider=self.name,
-                score=item.get("score"),
-                published_at=item.get("publishedDate"),
-            )
-            for item in data["results"]
-            if isinstance(item, dict) and item.get("url") and query.allows_url(str(item["url"]))
-        ]
-        return SearchResponse(
-            query=query,
-            provider=self.name,
-            results=results[: query.max_results],
-            latency_ms=self._elapsed_ms(started),
-        )
-```
+A price list that raises is logged and counted as 0; it never fails a call.
 
 ## Extract-only providers
 
-Jina Reader, Firecrawl or a self-hosted Crawl4AI can be added as providers that only
-implement `extract()`. Give them a `search()` that raises `UnsupportedOperationError`;
+The package itself gets no new extraction providers: `extract` is frozen (see
+[PROVIDERS.md](PROVIDERS.md#page-extraction)). In your own code, Jina Reader, Firecrawl or a
+self-hosted Crawl4AI can be added as providers that only implement `extract()`. Give them a `search()` that raises `UnsupportedOperationError`;
 the relay then uses them for `extract` and falls through them for `search`.
 
 When fetching pages yourself (Crawl4AI, Playwright), validate the target before the

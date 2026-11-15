@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/MaksicosUA/SeekRelay/blob/main/LICENSE)
 
 One async Python interface for web search in AI agents and RAG pipelines, with
-**Tavily**, **Brave Search** and a self-hosted **SearXNG** behind it.
+**Tavily**, **Brave Search**, **Exa** and a self-hosted **SearXNG** behind it.
 
 ```python
 from seekrelay import SeekRelay
@@ -17,7 +17,7 @@ async with SeekRelay.from_env() as relay:
 ```
 
 If Tavily runs out of credits, the same call is served by Brave; if Brave is rate-limited,
-by your own SearXNG. Application code never changes.
+by Exa or your own SearXNG. Application code never changes.
 
 ## How it works
 
@@ -40,7 +40,7 @@ between:
 | Problem | What SeekRelay does |
 |---|---|
 | Vendor lock-in, price changes | Providers are interchangeable behind `SearchProvider`; order is configuration |
-| Credits run out mid-month (requests just stop) | `QuotaExceededError` -> provider goes into cooldown -> next provider |
+| Credits run out mid-month (requests just stop) | A monthly quota per provider: `quota_low` at 80%, then the provider is skipped until the next period and the next one answers. A `QuotaExceededError` from the provider itself also pauses it |
 | 5xx, 429, timeouts | Retries 5xx and 429 with exponential back-off, honours short `Retry-After`, falls back on long ones and skips that provider until then; a timed-out request goes straight to the next provider |
 | An agent stuck waiting while every provider is slow | `time_budget` (30 s by default) caps one call across all providers and retries |
 | A fallback hides that a provider is down | `on_event`, `stats()` and `status()` hand your code alerts and counters; nothing is stored and no service is built in |
@@ -48,23 +48,27 @@ between:
 | Different response shapes | One normalised `SearchResponse` / `SearchResult` model |
 | Prompt injection via web pages | `to_llm_context()` removes invisible characters, escapes all web text and labels it untrusted |
 | Agents leaking personal data or keys into queries | `PIIGuard` blocks e-mails, card numbers, IBANs, Ukrainian tax numbers and secrets before any request |
-| Paying twice for the same lookup | TTL cache for identical queries |
+| Paying twice for the same lookup | TTL cache for identical queries; with `cache_path`, a SQLite file shared by processes and kept across restarts |
 | Duplicate URLs (`utm_*`, `www.`, trailing `/`) | Canonical-URL de-duplication |
 
 ## Providers
 
-| | Tavily | Brave Search | SearXNG |
-|---|---|---|---|
-| Type | AI-native search API | Independent web index | Self-hosted metasearch |
-| Web search | yes | yes | yes |
-| News search | yes | yes | yes (`news` category) |
-| Page extraction | yes (`extract`) | no | no |
-| Domain filter | native | `site:` + client-side | `site:` + client-side |
-| Time filter | day/week/month/year | day/week/month/year | day/week/month/year* |
-| Cost | credits (free tier) | per request | your server only |
+| | Tavily | Brave Search | Exa | SearXNG |
+|---|---|---|---|---|
+| Type | AI-native search API | Independent web index | Search by meaning, own index | Self-hosted metasearch |
+| Web search | yes | yes | yes | yes |
+| News search | yes | yes | yes (`news` category) | yes (`news` category) |
+| Page extraction | yes (`extract`) | no | no | no |
+| Domain filter | native | `site:` + client-side | native + client-side | `site:` + client-side |
+| Time filter | day/week/month/year | day/week/month/year | day/week/month/year | day/week/month/year* |
+| Cost | credits (free tier) | per request | per request (free tier) | your server only |
 
 \* depends on the upstream engines. Details, limits and pricing notes:
 [docs/PROVIDERS.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/PROVIDERS.md).
+
+SeekRelay is a search layer: it finds links and snippets. `extract` stays as it is, through
+Tavily only; for JavaScript-heavy pages, whole sites or structured data use a dedicated
+extraction tool next to it, such as a self-hosted Firecrawl or Crawl4AI.
 
 ## Install
 
@@ -169,9 +173,14 @@ def on_event(event):  # a plain function; it runs inside the call, so keep it fa
         alert_queue.put_nowait(f"{event.provider}: {event.kind} ({event.error})")
 
 
-relay = SeekRelay.from_env(on_event=on_event)
+relay = SeekRelay.from_env(
+    on_event=on_event,
+    quotas={"tavily": 1000},  # quota_low at 80%, skipped at 100% until the 1st
+    cache_path="seekrelay.sqlite",  # cache and quota counts survive a restart
+)
 relay.stats().providers["tavily"].served_as_backup  # counters since start
 relay.status()["tavily"].state  # "up" or "down"
+relay.status()["tavily"].quota_left  # credits left this month
 ```
 
 Events never hold the query, URLs or keys. [docs/MONITORING.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/MONITORING.md)
@@ -207,7 +216,7 @@ Providers without credentials are skipped, so one `.env` works everywhere.
 | [docs/CONFIGURATION.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/CONFIGURATION.md) | Environment variables and constructor options |
 | [docs/MONITORING.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/MONITORING.md) | Events, counters and provider state: how to see that search is degrading |
 | [docs/SECURITY.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/SECURITY.md) | Threat model: prompt injection, data leakage, keys, self-hosting |
-| [docs/EXTENDING.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/EXTENDING.md) | Adding a provider (Exa, Firecrawl, Jina Reader ...) |
+| [docs/EXTENDING.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/EXTENDING.md) | Adding a provider and its price list |
 | [docs/DEPLOY_SEARXNG.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/DEPLOY_SEARXNG.md) | Private SearXNG on a VPS with Docker Compose |
 | [docs/LIVE_CHECK.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/LIVE_CHECK.md) | Results of runs against real services, compared with the code's assumptions |
 
@@ -234,22 +243,29 @@ src/seekrelay/
 ├── pii.py            # PIIGuard
 ├── _text.py          # characters that must not reach a terminal or a model
 ├── cache.py          # TTL + LRU cache
+├── store.py          # optional SQLite file: cache on disk, quota counts
+├── quota.py          # credits per provider and month
 ├── config.py         # env-based construction, .env reader
 ├── cli.py            # seekrelay command
 └── providers/
     ├── base.py       # SearchProvider ABC, HTTP + error mapping
     ├── tavily.py
     ├── brave.py
+    ├── exa.py
     └── searxng.py
 ```
 
 ## Status and limitations
 
 - All providers are covered by tests against mocked HTTP responses built from the
-  providers' documentation (October 2026). SearXNG and Tavily have also been checked live;
-  the Brave Search API has not yet, so run a smoke test with your key before relying on it.
-- Only Tavily implements `extract`. Brave and SearXNG return snippets.
-- The cache, the counters and the rate limit are per-process and in-memory.
+  providers' documentation (October and November 2026). SearXNG, Tavily and Exa have also
+  been checked live; the Brave Search API has not yet, so run a smoke test with your key
+  before relying on it.
+- Only Tavily implements `extract`, and `extract` gets no new providers: SeekRelay is a
+  search layer.
+- The counters and the rate limit are per-process and in-memory. The cache and the quota
+  counts are too, unless `cache_path` names a file; quota counts are the relay's own
+  estimate (`sync_quotas()` raises it to Tavily's number when that is higher).
 - `PIIGuard` is a seatbelt for obvious identifiers, not a DLP system. It prefers letting an
   unusual spelling through to blocking ordinary queries; the known gaps are listed in
   [docs/SECURITY.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/SECURITY.md#pii-guard-details).

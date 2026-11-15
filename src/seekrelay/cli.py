@@ -22,6 +22,7 @@ import logging
 import os
 import sys
 import textwrap
+import time
 from collections.abc import Sequence
 from typing import Any, TextIO
 
@@ -61,7 +62,7 @@ class _SafeArgumentParser(argparse.ArgumentParser):
 def _build_parser() -> argparse.ArgumentParser:
     parser = _SafeArgumentParser(
         prog="seekrelay",
-        description="Web search for AI agents through Tavily, Brave and SearXNG with fallback.",
+        description="Web search for AI agents: Tavily, Brave, Exa and SearXNG with fallback.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
@@ -176,8 +177,15 @@ def _print_extract(response: ExtractResponse, fmt: str) -> None:
 async def _run(args: argparse.Namespace, relay: SeekRelay) -> int:
     async with relay:
         if args.command == "providers":
-            for index, name in enumerate(relay.provider_names, start=1):
-                _emit(f"{index}. {name}")
+            for index, status in enumerate(relay.status().values(), start=1):
+                line = f"{index}. {status.name}"
+                if status.quota is not None and status.quota_resets_at is not None:
+                    resets = time.strftime("%Y-%m-%d", time.gmtime(status.quota_resets_at))
+                    line += (
+                        f" (quota: {status.quota_used or 0:g} of {status.quota:g} used, "
+                        f"starts over {resets} UTC)"
+                    )
+                _emit(line)
             return EXIT_OK
         if args.command == "search":
             options: dict[str, Any] = {

@@ -31,7 +31,7 @@ from ..models import (
     is_http_url,
     optional_str,
 )
-from .base import SearchProvider, parse_retry_after
+from .base import SearchProvider, parse_retry_after, require_https
 
 __all__ = ["BRAVE_BASE_URL", "BRAVE_COUNTRIES", "BRAVE_LANGUAGES", "BraveProvider"]
 
@@ -118,9 +118,9 @@ class BraveProvider(SearchProvider):
             raise ConfigurationError("Brave API key is empty")
         if safesearch not in _SAFESEARCH_VALUES:
             raise ConfigurationError(f"safesearch must be one of {', '.join(_SAFESEARCH_VALUES)}")
+        self._base_url = require_https(base_url, "Brave")
         super().__init__(**kwargs)
         self._api_key = api_key.strip()
-        self._base_url = base_url.rstrip("/")
         self._safesearch = safesearch
         self._extra_snippets = extra_snippets
 

@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from types import TracebackType
 from typing import Any, ClassVar, NoReturn
+from urllib.parse import urlsplit
 
 import httpx
 
 from .._version import __version__
 from ..errors import (
     AuthenticationError,
+    ConfigurationError,
     InvalidRequestError,
     ProviderError,
     ProviderTimeoutError,
@@ -27,15 +31,18 @@ from ..errors import (
     ResponseFormatError,
     UnsupportedOperationError,
 )
-from ..models import ExtractResponse, SearchQuery, SearchResponse
+from ..models import ExtractResponse, SearchQuery, SearchResponse, is_http_url
 
 __all__ = [
     "DEFAULT_MAX_CONCURRENCY",
     "DEFAULT_TIMEOUT",
     "DEFAULT_USER_AGENT",
     "MAX_RESPONSE_BYTES",
+    "ProviderUsage",
     "SearchProvider",
+    "is_loopback_url",
     "parse_retry_after",
+    "require_https",
 ]
 
 logger = logging.getLogger("seekrelay")
@@ -66,6 +73,56 @@ def parse_retry_after(value: str | None) -> float | None:
     if not math.isfinite(seconds):
         return None
     return max(seconds, 0.0)
+
+
+def is_loopback_url(url: str) -> bool:
+    """True when ``url`` points at this machine (``localhost``, ``127.x.x.x``, ``::1``).
+
+    Addresses are parsed, not matched as text: ``127.evil.example`` is a remote name.
+    """
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def require_https(base_url: str, provider: str) -> str:
+    """Check a base URL that an API key is sent to and return it without a trailing slash.
+
+    Plain ``http`` would send the key unencrypted, so it is only accepted for this machine
+    (a local proxy or a test server).
+
+    Raises:
+        ConfigurationError: not an absolute http(s) URL, or ``http`` to another host.
+    """
+    if not isinstance(base_url, str) or not is_http_url(base_url):
+        # Without the value: a base URL can hold a password.
+        raise ConfigurationError(f"{provider} base URL is not an absolute http(s) URL")
+    url = base_url.strip().rstrip("/")
+    if urlsplit(url).scheme.lower() != "https" and not is_loopback_url(url):
+        raise ConfigurationError(
+            f"{provider} base URL must use https: the API key would travel unencrypted "
+            "(plain http is accepted only for localhost)"
+        )
+    return url
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderUsage:
+    """What a provider reports about the current billing period of its key.
+
+    ``used`` and ``limit`` are in the provider's own units; ``limit`` is ``None`` when the
+    provider reports no limit.
+    """
+
+    used: float
+    limit: float | None = None
 
 
 def _find_message(data: Any, depth: int = 0) -> str | None:
@@ -131,6 +188,22 @@ class SearchProvider(ABC):
     async def extract(self, urls: Sequence[str], *, advanced: bool = False) -> ExtractResponse:
         """Fetch clean page content. Not every provider supports it."""
         raise UnsupportedOperationError(self.name, "extract is not supported by this provider")
+
+    def search_credits(self, query: SearchQuery) -> float:
+        """What one successful search costs, in the provider's own units (an estimate).
+
+        The relay adds it up for ``stats()`` and for a monthly quota. The default is one
+        unit per request; a provider with another price list overrides it.
+        """
+        return 1.0
+
+    def extract_credits(self, response: ExtractResponse, *, advanced: bool = False) -> float:
+        """What one successful ``extract`` call cost, in the provider's own units."""
+        return 1.0
+
+    async def fetch_usage(self) -> ProviderUsage | None:
+        """Ask the provider how much of its key's period is used. ``None``: it cannot say."""
+        return None
 
     async def aclose(self) -> None:
         if self._owns_client:

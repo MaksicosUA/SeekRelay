@@ -1,8 +1,14 @@
 # Providers
 
 How each provider maps the common `SearchQuery`, what it returns and where it falls
-short. Pricing notes reflect the providers' public pages in October 2026 and change
-often; check the official pages before budgeting.
+short. Pricing notes reflect the providers' public pages in October and November 2026 and
+change often; check the official pages before budgeting.
+
+Every base URL that an API key is sent to must use `https`; plain `http` is accepted only for
+`localhost`, `127.x.x.x` and `::1` (a local proxy or a test server). The relay counts what each
+successful call costs in the provider's own units, for `stats()` and for monthly quotas
+([MONITORING.md](MONITORING.md#credits-and-monthly-quotas)); the prices it uses are listed
+under each provider.
 
 ## Common model
 
@@ -16,13 +22,14 @@ often; check the official pages before budgeting.
 | `include_domains`, `exclude_domains` | Bare domains; subdomains match (`dou.ua` matches `jobs.dou.ua`). Internationalised domains are stored as punycode (`работа.рф` -> `xn--80aac6chp.xn--p1ai`) and match result URLs in either spelling |
 | `language` | ISO 639-1 (`en`, `uk`, `ru`, ...) |
 | `country` | ISO 3166-1 alpha-2 (`ua`, `kz`, `de`, ...) |
-| `include_raw_content` | Full page text in results (Tavily only) |
+| `include_raw_content` | Full page text in results (Tavily only; the others ignore it) |
 
 ---
 
 ## Tavily
 
-* Endpoints: `POST https://api.tavily.com/search`, `POST https://api.tavily.com/extract`
+* Endpoints: `POST https://api.tavily.com/search`, `POST https://api.tavily.com/extract`,
+  `GET https://api.tavily.com/usage` (only for `sync_quotas()`)
 * Auth: `Authorization: Bearer tvly-...`
 * Docs: <https://docs.tavily.com/documentation/api-reference>
 
@@ -73,6 +80,11 @@ budget, batches still running 50 ms before it runs out are cancelled and reporte
   1 credit per 5 successful URLs (advanced 2); the Research endpoint (not used here)
   costs up to 250 credits per call.
 * Owned by Nebius since 2026; the brand and API continue.
+* Counted by the relay: search 1 credit (`advanced` 2); `extract` 1 credit per 5 pages
+  returned (`advanced` 2), rounded up over the whole call, so a call split into batches may be
+  counted a credit lower than billed. `GET /usage` reports the number for the key's billing
+  period (the plan's numbers when the key has no limit of its own), but with a delay of at
+  least minutes: `relay.sync_quotas()` uses it only to raise the relay's count.
 
 ### Strengths / limits
 
@@ -130,12 +142,68 @@ search through SearXNG (28 of 28 results on the requested domains, see
 
 * $5 per 1,000 requests with $5 of free credit per month (the old perpetual free tier
   was retired in February 2026).
+* Counted by the relay: 1 per request.
 * Independent index (not derived from Google/Bing), SOC 2 Type II.
 
 ### Strengths / limits
 
 + Fast, own index, strong results in independent agentic-search benchmarks.
 - No page extraction; snippets only. `extra_snippets` availability depends on plan.
+
+---
+
+## Exa
+
+* Endpoint: `POST https://api.exa.ai/search`
+* Auth: `x-api-key: <key>` (`EXA_API_KEY`)
+* Docs: <https://exa.ai/docs/reference/search>
+
+Exa searches its own index by meaning rather than by matching words, so it finds pages a
+keyword engine misses ("companies that make X", "posts like this one"). SeekRelay uses it
+for search only.
+
+### Parameter mapping
+
+| SearchQuery | Exa `/search` body |
+|---|---|
+| `text` | `query` |
+| `max_results` | `numResults` |
+| `include_domains` / `exclude_domains` | `includeDomains` / `excludeDomains`, each domain also as `*.domain` so that subdomains match as everywhere in SeekRelay; then the client-side filter |
+| `topic=news` | `category: "news"` |
+| `time_range` | `startPublishedDate`: now minus 1, 7, 30 or 365 days, UTC |
+| `depth` | not sent: the `deep` search types cost about twice as much |
+| `language`, `country`, `include_raw_content` | not sent (DEBUG log) |
+| provider option `search_type` | `type`: `auto` (default), `fast`, `instant` or `lite` |
+| provider option `highlights=True` | `contents.highlights` with `maxCharacters: 600`; the passages are joined into the snippet with ` … ` (a summary, when present, is used if there are none). The limit applies per passage: snippets of 240-1,280 characters came back in the live check |
+
+The snippet is made of highlights, the short passages that match the query. Full page text
+(`contents.text`, the `/contents` endpoint) is never requested: SeekRelay is a search layer.
+`publishedDate` is Exa's estimate of the creation date.
+
+### Status codes
+
+| Code | Exception |
+|---|---|
+| 401, 403 | `AuthenticationError` |
+| 402 | `QuotaExceededError` (credits or a spending budget used up) |
+| 400, 422 | `InvalidRequestError` (e.g. a filter the category does not support) |
+| 429 | `RateLimitError` (`Retry-After`) |
+| 5xx | `ProviderUnavailableError` |
+
+### Cost notes (November 2026)
+
+* Free tier: $10 of credits on sign-up and $10 again on the 1st of every month.
+* Search (`auto`, `fast`): $7 per 1,000 requests for up to 10 results, highlights and text
+  of those 10 included since March 2026; each result above 10 costs $1 per 1,000. That makes
+  about 1,400 free searches a month.
+* Counted by the relay: 1 per request, so set the quota in requests
+  (`SEEKRELAY_QUOTA_EXA=1400`).
+
+### Strengths / limits
+
++ Finds by meaning; strong for research, companies and "more like this".
+- No language or country filter. Results for exact phrases, codes and fresh news can be
+  weaker than a keyword engine's.
 
 ---
 
@@ -185,7 +253,8 @@ Results keep `source_engines` (which upstream engines returned the URL) and Sear
 
 ### Cost
 
-Only the server. A small VPS is enough for personal agents and scheduled jobs.
+Only the server. A small VPS is enough for personal agents and scheduled jobs. The relay
+counts SearXNG as free (0 credits).
 
 ---
 
@@ -193,7 +262,16 @@ Only the server. A small VPS is enough for personal agents and scheduled jobs.
 
 | Workload | Suggested `SEEKRELAY_PROVIDERS` |
 |---|---|
-| Interactive agent, quality first | `tavily,brave,searxng` |
-| Scheduled jobs, cost first | `searxng,brave,tavily` |
+| Interactive agent, quality first | `tavily,brave,exa,searxng` |
+| Research, "find things like this" | `exa,tavily,searxng` |
+| Scheduled jobs, cost first | `searxng,brave,exa,tavily` |
+| Free tiers only, used to the end | any order, with `SEEKRELAY_QUOTA_<NAME>` set for each paid provider |
 | No paid keys | `searxng` |
-| Need page content | Tavily anywhere in the list (`extract` uses only capable providers) |
+
+## Page extraction
+
+SeekRelay is a search layer. `extract` stays as it is, through Tavily only, and gets no new
+providers or features; only fixes. Put Tavily anywhere in the list to use it. For more than
+that (JavaScript-heavy pages, whole sites, structured data by a schema) use a dedicated
+extraction tool next to SeekRelay, for example a self-hosted Firecrawl or Crawl4AI: search
+finds the links, the extractor reads them.

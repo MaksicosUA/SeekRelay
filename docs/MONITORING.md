@@ -42,8 +42,11 @@ relay = SeekRelay.from_env(on_event=on_event)
 | `limit_exceeded` | warning | `max_requests_per_minute` stopped the call | `error`, `seconds` (until the next call can pass) |
 | `provider_down` | alert | a provider stopped working | `provider`, `error`, `status_code` |
 | `provider_up` | alert | it works again | `provider`, `seconds` (length of the outage) |
+| `quota_low` | warning | 80% of a provider's monthly quota is counted (once per period) | `provider`, `credits` (used), `quota` |
 
-Every event also has `operation` (`search` or `extract`) and `at` (`time.time()`). A call
+Every event also has `operation` (`search` or `extract`) and `at` (`time.time()`). A quota
+that runs out gives `cooldown` and `provider_down` with `error="QuotaExceededError"`,
+`credits` and `quota`; `seconds` of the cooldown runs to the end of the period. A call
 where the first provider runs out of credits gives
 `failure`, `cooldown`, `provider_down`, `fallback`, `served`; while that provider is paused,
 each call gives `fallback`, `served`.
@@ -98,6 +101,7 @@ call's budget ran out, possibly spent by an earlier provider). They are still co
 | `served_as_backup` | answers given after an earlier provider failed or was skipped |
 | `latency_ms_avg`, `latency_ms_max` | latency of successful calls |
 | `errors` | errors by class, including failed batches of an `extract` that still returned pages |
+| `credits_used` | estimated cost of the successful calls, in the provider's units (always counted, quota or not) |
 
 The counters only grow. For a period, subtract an earlier snapshot from a later one, as
 `hourly_summary.py` does. They live in the process: a restart resets them, and with several
@@ -108,13 +112,54 @@ processes you add them up outside, for example from events.
 `relay.status()` returns a dict in priority order of `ProviderStatus`: `state` (`up` or
 `down`), `since` (wall-clock time of the last change, or of the relay's creation),
 `cooldown_remaining` (seconds), `consecutive_failures` and `last_error` (a class name).
+With a quota for the provider also `quota`, `quota_used`, `quota_left` and
+`quota_resets_at` (wall-clock time); without one they are `None`. The CLI shows them with
+`seekrelay providers`.
+
+## Credits and monthly quotas
+
+Free tiers run out in the middle of a month, and a provider then answers every call with an
+error until the 1st. With a quota the relay sees that coming:
+
+```python
+relay = SeekRelay.from_env(
+    quotas={"tavily": 1000, "exa": 1400},  # or SEEKRELAY_QUOTA_TAVILY=1000 ...
+    cache_path="/var/lib/myagent/seekrelay.sqlite",  # the counts survive a restart
+)
+```
+
+1. After each successful call the relay adds its price, in the provider's own units:
+
+   | Provider | Counted |
+   |---|---|
+   | Tavily | search 1 credit, `advanced` 2; `extract` 1 per 5 pages returned (`advanced` 2) |
+   | Brave, Exa | 1 per request |
+   | SearXNG | 0 |
+   | your own provider | 1 per call unless it overrides `search_credits()` ([EXTENDING.md](EXTENDING.md#price-list)) |
+
+   Cache hits and failed calls cost nothing.
+2. At 80% it sends `quota_low` (and logs a `WARNING`), once per provider and period.
+3. At 100% the provider is skipped until the period ends (`quota_stop=False` only warns).
+   The next provider answers, as after any other cooldown.
+4. A period starts at 00:00 UTC on `quota_reset_day` (default 1) of each month; set it to
+   the day your plan renews.
+
+The count is the relay's estimate. It does not see what the same key spends elsewhere, and
+without `cache_path` it starts from zero at every restart. With the file, every process that
+uses it adds to one count; a process sees the others' calls in `status()` after its own
+next call. `await relay.sync_quotas()` asks the providers that can tell (Tavily, through
+`GET /usage`) and raises the count to their number when it is higher: credits the same key
+spent elsewhere, or before the file existed. Call it at start-up or once an hour. A lower
+number is ignored, because Tavily's `/usage` lags behind: in the live check of 2026-11-15
+it still did not show a search after a minute
+([LIVE_CHECK.md](LIVE_CHECK.md#run-of-2026-11-15-quotas-and-the-cache-file-before-the-040-release)).
 
 ## Memory and cost
 
 Events are not stored: the relay creates one, hands it to the handler and keeps no
 reference. Counters and state have a fixed size, keyed only by provider names and error
 classes (at most 32 classes per provider; more are counted as `other`), never by query text
-or URLs. An event holds the error's class name, not the exception, so it cannot keep a
+or URLs. A quota adds three values per provider (period, count, warned), also in the file. An event holds the error's class name, not the exception, so it cannot keep a
 traceback, and with it a response body, alive.
 
 Measured on one machine (Python 3.12): an event and a call of an empty handler cost about
@@ -130,7 +175,7 @@ memory by 0.1 MiB.
 | A provider is down | `provider_down` events, `status()` |
 | Answers come from the backup | `served_as_backup` against `ok` of the first provider, `fallback` events |
 | Nothing answers | `all_failed` in `stats()` and events |
-| Credits or keys | `errors["QuotaExceededError"]`, `errors["AuthenticationError"]` |
+| Credits or keys | `quota_low` events, `status()[name].quota_left`, `errors["QuotaExceededError"]`, `errors["AuthenticationError"]` |
 | A looping agent | `limit_exceeded`, a jump in `searches` |
 | Your monitoring itself fails | `handler_errors` |
 

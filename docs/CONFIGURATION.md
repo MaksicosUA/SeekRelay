@@ -8,10 +8,11 @@ and `from_env(**overrides)` win over the environment.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SEEKRELAY_PROVIDERS` | `tavily,brave,searxng` | Priority order, comma-separated. Providers without credentials are skipped |
+| `SEEKRELAY_PROVIDERS` | `tavily,brave,exa,searxng` | Priority order, comma-separated. Providers without credentials are skipped |
 | `TAVILY_API_KEY` | - | Enables Tavily |
 | `TAVILY_INCLUDE_ANSWER` | `false` | Ask Tavily for a short generated answer (`response.answer`) |
 | `BRAVE_API_KEY` | - | Enables Brave. `BRAVE_SEARCH_API_KEY` is accepted as an alias |
+| `EXA_API_KEY` | - | Enables Exa |
 | `SEARXNG_BASE_URL` | - | Enables SearXNG, e.g. `http://127.0.0.1:8888` |
 | `SEARXNG_ENGINES` | instance default | Comma-separated engine names for web search; they replace the instance's default engines. News searches use the instance's news engines |
 | `SEARXNG_AUTH_HEADER` | - | Full `Authorization` header value for a protected instance (e.g. `Basic dXNlcjpwYXNz`) |
@@ -24,6 +25,11 @@ and `from_env(**overrides)` win over the environment.
 | `SEEKRELAY_MAX_CONCURRENCY` | `8` | Requests in flight to each provider; more wait for a free slot. `0` means no cap |
 | `SEEKRELAY_MAX_REQUESTS_PER_MINUTE` | no limit | Calls per minute that may reach the providers (cache hits are free); `0` or empty means no limit |
 | `SEEKRELAY_PII_GUARD` | `true` | `false` disables the PII guard |
+| `SEEKRELAY_FALLBACK_ON_EMPTY` | `false` | `true` tries the next provider after an answer with no results; if all are empty, the first empty answer is returned |
+| `SEEKRELAY_CACHE_PATH` | - | A SQLite file for the cache and the quota counts, shared by processes and kept across restarts (created with permissions `0600`). Empty: both stay in memory |
+| `SEEKRELAY_QUOTA_TAVILY`, `_BRAVE`, `_EXA`, `_SEARXNG` | no quota | Credits per month for that provider, in its own units (Tavily credits, Brave and Exa requests). A quota for a provider without credentials is ignored |
+| `SEEKRELAY_QUOTA_RESET_DAY` | `1` | Day of the month (1-28, 00:00 UTC) the quotas start over; set it to the day your plan renews |
+| `SEEKRELAY_QUOTA_STOP` | `true` | `false` only warns when a quota is used up, instead of skipping the provider until the next period |
 
 Boolean values accept `true/false`, `1/0`, `yes/no`, `on/off`. An empty value means
 "use the default" (so `SEEKRELAY_PII_GUARD=` keeps the guard on). Numbers must be
@@ -82,6 +88,10 @@ inside a line is an error. A UTF-8 BOM is skipped, and a file over 1 MiB is refu
 | `time_budget` | `30.0` | Max seconds for one call across all providers; when it runs out the running request is cancelled, the rest are skipped and the call raises `AllProvidersFailedError`. `None` means no limit. `search(..., time_budget=5)` and `extract(..., time_budget=5)` set it for one call, `time_budget=None` lifts it for one call |
 | `max_requests_per_minute` | `None` | Calls per minute that may reach the providers; over it a call raises `LimitExceededError` at once (with `retry_after`) and sends nothing. Cache hits are free. `None` means no limit |
 | `on_event` | `None` | A plain function that receives a `RelayEvent` at each step; see [MONITORING.md](MONITORING.md) |
+| `cache_path` | `None` | A SQLite file for the search cache and the quota counts. The file cache follows `cache_ttl` and `cache_max_bytes` (oldest entries go first, by the exact size of the stored JSON) and is checked after the memory cache; an entry is served only within the reading relay's own `cache_ttl`, whoever wrote it. Quota counts are kept even without `cache_ttl`. A file that cannot be used is reported once and the relay goes on without it |
+| `quotas` | `None` | Credits per month by provider name, e.g. `{"tavily": 1000, "exa": 1400}`; see [MONITORING.md](MONITORING.md#credits-and-monthly-quotas) |
+| `quota_reset_day` | `1` | Day of the month (1-28, 00:00 UTC) the quotas start over |
+| `quota_stop` | `True` | Skip a provider whose quota is used up until the next period; `False` only counts and warns |
 
 ### `RetryPolicy`
 
@@ -102,6 +112,7 @@ provider, default 8, `None` for no cap; a request waiting for a slot is not yet 
 |---|---|
 | `TavilyProvider(api_key, ...)` | `base_url`, `include_answer` |
 | `BraveProvider(api_key, ...)` | `base_url`, `safesearch` (`off`/`moderate`/`strict`), `extra_snippets` |
+| `ExaProvider(api_key, ...)` | `base_url`, `search_type` (`auto`/`fast`/`instant`/`lite`), `highlights` |
 | `SearXNGProvider(base_url, ...)` | `engines`, `safesearch` (0/1/2), `headers` |
 
 ### `PIIGuard`
@@ -116,6 +127,10 @@ provider, default 8, `None` for no cap; a request waiting for a slot is not yet 
 | `detect_secrets` | `True` |
 
 Rules and known gaps: [SECURITY.md](SECURITY.md#pii-guard-details).
+
+A `base_url` that carries an API key (Tavily, Brave, Exa) must use `https`; plain `http` is
+accepted only for `localhost`, `127.x.x.x` and `::1`. SearXNG may use plain `http`, but an
+`Authorization` header sent that way to another host is reported at `WARNING`.
 
 ## Logging
 
@@ -156,6 +171,18 @@ SeekRelay.from_env(
     max_requests_per_minute=30,  # an agent in a loop cannot burn the credits
 )
 ```
+
+**Free tiers used to the end, across restarts**
+
+```bash
+SEEKRELAY_PROVIDERS=tavily,exa,searxng
+SEEKRELAY_QUOTA_TAVILY=1000
+SEEKRELAY_QUOTA_EXA=1400
+SEEKRELAY_CACHE_PATH=/var/lib/myagent/seekrelay.sqlite
+```
+
+Tavily answers until its 1,000 credits are counted, then Exa, then your SearXNG; on the 1st
+everything starts over. Repeated queries come from the file and cost nothing.
 
 **Tests in your own project**: inject a provider whose client uses
 `httpx.MockTransport`, exactly as this project's `tests/` do.

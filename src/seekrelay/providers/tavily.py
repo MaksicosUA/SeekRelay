@@ -30,6 +30,7 @@ from ..models import (
     ExtractedPage,
     ExtractResponse,
     FailedExtraction,
+    SearchDepth,
     SearchQuery,
     SearchResponse,
     SearchResult,
@@ -38,7 +39,7 @@ from ..models import (
     optional_str,
     validate_public_url,
 )
-from .base import SearchProvider
+from .base import ProviderUsage, SearchProvider, require_https
 
 __all__ = ["TAVILY_BASE_URL", "TAVILY_COUNTRY_NAMES", "TavilyProvider"]
 
@@ -46,6 +47,7 @@ logger = logging.getLogger("seekrelay")
 
 TAVILY_BASE_URL = "https://api.tavily.com"
 EXTRACT_BATCH_SIZE = 20  # documented maximum number of URLs per /extract call
+_PAGES_PER_CREDIT = 5  # extract: 1 credit per 5 successful URLs (advanced: 2)
 _BUDGET_MARGIN = 0.05  # seconds: return finished batches before the relay cancels the call
 
 TAVILY_COUNTRY_NAMES: dict[str, str] = {
@@ -236,7 +238,8 @@ class TavilyProvider(SearchProvider):
 
     Args:
         api_key: ``tvly-...`` key from https://app.tavily.com.
-        base_url: Override for proxies or the EU endpoint if you use one.
+        base_url: Override for proxies or the EU endpoint if you use one. Must be ``https``
+            (plain ``http`` only for localhost): the key goes in a header.
         include_answer: Ask Tavily for a short LLM-generated answer (``basic``).
         **kwargs: ``timeout``, ``client``, ``user_agent`` - see :class:`SearchProvider`.
 
@@ -257,9 +260,9 @@ class TavilyProvider(SearchProvider):
     ) -> None:
         if not api_key or not api_key.strip():
             raise ConfigurationError("Tavily API key is empty")
+        self._base_url = require_https(base_url, "Tavily")
         super().__init__(**kwargs)
         self._api_key = api_key.strip()
-        self._base_url = base_url.rstrip("/")
         self._include_answer = include_answer
 
     # ------------------------------------------------------------------ search
@@ -441,6 +444,34 @@ class TavilyProvider(SearchProvider):
             if isinstance(item, dict)
         ]
         return pages, failed
+
+    # ------------------------------------------------------------------ credits
+
+    def search_credits(self, query: SearchQuery) -> float:
+        return 2.0 if query.depth is SearchDepth.ADVANCED else 1.0
+
+    def extract_credits(self, response: ExtractResponse, *, advanced: bool = False) -> float:
+        per_credit = math.ceil(len(response.pages) / _PAGES_PER_CREDIT)
+        return float(per_credit * (2 if advanced else 1))
+
+    async def fetch_usage(self) -> ProviderUsage | None:
+        """Credits used in the key's billing period, from ``GET /usage``.
+
+        A key without a limit of its own shares the plan's, so the plan's numbers are used.
+        """
+        response = await self._send("GET", f"{self._base_url}/usage", headers=self._headers())
+        data = self._json(response)
+        key = data.get("key") if isinstance(data, dict) else None
+        account = data.get("account") if isinstance(data, dict) else None
+        if isinstance(key, dict) and _as_float(key.get("limit")) is not None:
+            used, limit = _as_float(key.get("usage")), _as_float(key.get("limit"))
+        elif isinstance(account, dict):
+            used, limit = _as_float(account.get("plan_usage")), _as_float(account.get("plan_limit"))
+        else:
+            used, limit = None, None
+        if used is None or used < 0:
+            raise ResponseFormatError(self.name, "usage missing in /usage response")
+        return ProviderUsage(used=used, limit=limit if limit is not None and limit > 0 else None)
 
     # ------------------------------------------------------------------ internals
 

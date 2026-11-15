@@ -51,7 +51,14 @@ from .models import (
     Topic,
 )
 from .pii import PIIGuard
-from .providers import BraveProvider, SearchProvider, SearXNGProvider, TavilyProvider
+from .providers import (
+    BraveProvider,
+    ExaProvider,
+    ProviderUsage,
+    SearchProvider,
+    SearXNGProvider,
+    TavilyProvider,
+)
 from .relay import RetryPolicy, SeekRelay
 
 # Library convention: emit nothing unless the application configures logging.
@@ -63,6 +70,7 @@ __all__ = [
     "BraveProvider",
     "ConfigurationError",
     "EventHandler",
+    "ExaProvider",
     "ExtractResponse",
     "ExtractedPage",
     "FailedExtraction",
@@ -76,6 +84,7 @@ __all__ = [
     "ProviderStatus",
     "ProviderTimeoutError",
     "ProviderUnavailableError",
+    "ProviderUsage",
     "QueryRejectedError",
     "QuotaExceededError",
     "RateLimitError",

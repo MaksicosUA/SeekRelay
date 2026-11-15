@@ -30,6 +30,12 @@ Thumbs.db
 
 # Example output
 vacancies.json
+seekrelay-events.jsonl*
+
+# Cache files (SEEKRELAY_CACHE_PATH): they hold queries and results
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 
 # Local notes
 CLAUDE.md

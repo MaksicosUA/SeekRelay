@@ -34,8 +34,8 @@
 <text x="774.5" y="191" font-size="13" font-weight="700" text-anchor="middle" fill="#2da44e">M4</text>
 <text x="800.5" y="192" font-size="17" font-weight="650" fill="#1f2328">Cache</text>
 <text x="758.5" y="224" font-size="14" fill="#59636e">The same query within 10</text>
-<text x="758.5" y="244" font-size="14" fill="#59636e">minutes is answered from</text>
-<text x="758.5" y="264" font-size="14" fill="#59636e">memory, for free.</text>
+<text x="758.5" y="244" font-size="14" fill="#59636e">minutes comes from memory</text>
+<text x="758.5" y="264" font-size="14" fill="#59636e">or a cache file, free.</text>
 <g filter="url(#s)"><rect x="990.0" y="160" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
 <rect x="990.0" y="174" width="4" height="110" rx="2" fill="#2f81f7"/>
 <rect x="1006.0" y="174" width="32" height="24" rx="12" fill="#2f81f722"/>
@@ -70,8 +70,8 @@
 <text x="32.0" y="483" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M6</text>
 <text x="58.0" y="484" font-size="17" font-weight="650" fill="#1f2328">Pick provider</text>
 <text x="16.0" y="516" font-size="14" fill="#59636e">Providers are tried in your</text>
-<text x="16.0" y="536" font-size="14" fill="#59636e">order; paused ones are</text>
-<text x="16.0" y="556" font-size="14" fill="#59636e">skipped.</text>
+<text x="16.0" y="536" font-size="14" fill="#59636e">order; paused or used-up</text>
+<text x="16.0" y="556" font-size="14" fill="#59636e">ones are skipped.</text>
 <g filter="url(#s)"><rect x="247.5" y="452" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
 <rect x="247.5" y="466" width="4" height="110" rx="2" fill="#2f81f7"/>
 <rect x="263.5" y="466" width="32" height="24" rx="12" fill="#2f81f722"/>
@@ -93,9 +93,9 @@
 <rect x="758.5" y="466" width="32" height="24" rx="12" fill="#2f81f722"/>
 <text x="774.5" y="483" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M9</text>
 <text x="800.5" y="484" font-size="17" font-weight="650" fill="#1f2328">Store</text>
-<text x="758.5" y="516" font-size="14" fill="#59636e">Non-empty answers are</text>
-<text x="758.5" y="536" font-size="14" fill="#59636e">cached for 10 minutes, 64</text>
-<text x="758.5" y="556" font-size="14" fill="#59636e">MiB at most.</text>
+<text x="758.5" y="516" font-size="14" fill="#59636e">Credits are counted; non-</text>
+<text x="758.5" y="536" font-size="14" fill="#59636e">empty answers are cached</text>
+<text x="758.5" y="556" font-size="14" fill="#59636e">for 10 minutes.</text>
 <g filter="url(#s)"><rect x="990.0" y="452" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
 <rect x="990.0" y="466" width="4" height="110" rx="2" fill="#2f81f7"/>
 <rect x="1006.0" y="466" width="41" height="24" rx="12" fill="#2f81f722"/>
@@ -155,6 +155,8 @@
 <text x="707.7" y="764" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">provider_down</text>
 <rect x="774.8000000000001" y="744" width="103.4" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
 <text x="826.5000000000001" y="764" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">provider_up</text>
+<rect x="886.2" y="744" width="88.60000000000001" height="30" rx="15" fill="#8957e51f" stroke="#8957e5"/>
+<text x="930.5" y="764" font-size="13.5" font-weight="600" text-anchor="middle" fill="#8957e5">quota_low</text>
 <text x="515.0" y="802" font-size="14" fill="#59636e">on_event(handler) gets each one; stats() and status() give counters and provider state.</text>
 <text x="515.0" y="824" font-size="14" fill="#59636e">Nothing is stored, and no query, URL or key is ever in an event.</text>
 </g></svg>

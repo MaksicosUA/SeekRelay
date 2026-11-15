@@ -36,6 +36,7 @@ EventKind = Literal[
     "limit_exceeded",
     "provider_down",
     "provider_up",
+    "quota_low",
 ]
 Severity = Literal["info", "warning", "alert"]
 Operation = Literal["search", "extract"]
@@ -51,6 +52,7 @@ SEVERITY: dict[EventKind, Severity] = {
     "limit_exceeded": "warning",
     "provider_down": "alert",
     "provider_up": "alert",
+    "quota_low": "warning",
 }
 
 DOWN_AFTER_FAILURES = 3
@@ -82,6 +84,8 @@ class RelayEvent:
     failed: int | None = None
     from_cache: bool = False
     at: float = 0.0
+    credits: float | None = None
+    quota: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -98,6 +102,8 @@ class RelayEvent:
             "failed": self.failed,
             "from_cache": self.from_cache,
             "at": self.at,
+            "credits": self.credits,
+            "quota": self.quota,
         }
 
 
@@ -111,7 +117,9 @@ class ProviderStats:
 
     ``calls`` counts calls of the provider (with their retries), ``ok`` and ``failed`` how
     they ended, ``errors`` every error seen by class, including failed batches of an
-    ``extract`` that still returned pages. Latency covers successful calls.
+    ``extract`` that still returned pages. Latency covers successful calls. ``credits_used``
+    is the relay's estimate of what the successful calls cost, in the provider's own units
+    (see :meth:`~seekrelay.providers.base.SearchProvider.search_credits`).
     """
 
     calls: int = 0
@@ -123,6 +131,7 @@ class ProviderStats:
     latency_ms_total: float = 0.0
     latency_ms_max: float = 0.0
     errors: Mapping[str, int] = field(default_factory=dict)
+    credits_used: float = 0.0
 
     @property
     def latency_ms_avg(self) -> float:
@@ -139,6 +148,7 @@ class ProviderStats:
             "latency_ms_avg": round(self.latency_ms_avg, 1),
             "latency_ms_max": round(self.latency_ms_max, 1),
             "errors": dict(self.errors),
+            "credits_used": self.credits_used,
         }
 
 
@@ -178,7 +188,9 @@ class ProviderStatus:
     """The state of one provider right now.
 
     ``since`` is the wall-clock time (``time.time()``) of the last change between ``up`` and
-    ``down``, or of the relay's creation.
+    ``down``, or of the relay's creation. With a monthly quota set for the provider,
+    ``quota`` is that quota, ``quota_used`` the credits counted in the current period and
+    ``quota_resets_at`` the wall-clock time the period ends; without one all three are ``None``.
     """
 
     name: str
@@ -187,6 +199,16 @@ class ProviderStatus:
     cooldown_remaining: float
     consecutive_failures: int
     last_error: str | None
+    quota: float | None = None
+    quota_used: float | None = None
+    quota_resets_at: float | None = None
+
+    @property
+    def quota_left(self) -> float | None:
+        """Credits left in the current period (never below 0), ``None`` without a quota."""
+        if self.quota is None or self.quota_used is None:
+            return None
+        return max(self.quota - self.quota_used, 0.0)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -196,6 +218,10 @@ class ProviderStatus:
             "cooldown_remaining": round(self.cooldown_remaining, 1),
             "consecutive_failures": self.consecutive_failures,
             "last_error": self.last_error,
+            "quota": self.quota,
+            "quota_used": self.quota_used,
+            "quota_left": self.quota_left,
+            "quota_resets_at": self.quota_resets_at,
         }
 
 
@@ -207,6 +233,7 @@ class _ProviderRecord:
         "changed_at",
         "consecutive_failures",
         "cooldowns",
+        "credits",
         "down_since",
         "errors",
         "failed",
@@ -234,6 +261,7 @@ class _ProviderRecord:
         self.down_since = 0.0  # relay clock, for the length of an outage
         self.consecutive_failures = 0
         self.last_error: str | None = None
+        self.credits = 0.0
 
 
 class Monitor:
@@ -256,6 +284,9 @@ class Monitor:
 
     def retried(self, name: str) -> None:
         self._records[name].retries += 1
+
+    def spent(self, name: str, credits: float) -> None:
+        self._records[name].credits += credits
 
     def error_seen(self, name: str, error: str) -> None:
         record = self._records[name]
@@ -328,12 +359,21 @@ class Monitor:
                     latency_ms_total=r.latency_total,
                     latency_ms_max=r.latency_max,
                     errors=dict(r.errors),
+                    credits_used=r.credits,
                 )
                 for name, r in self._records.items()
             },
         )
 
-    def status(self, name: str, cooldown_remaining: float) -> ProviderStatus:
+    def status(
+        self,
+        name: str,
+        cooldown_remaining: float,
+        *,
+        quota: float | None = None,
+        quota_used: float | None = None,
+        quota_resets_at: float | None = None,
+    ) -> ProviderStatus:
         record = self._records[name]
         return ProviderStatus(
             name=name,
@@ -342,4 +382,7 @@ class Monitor:
             cooldown_remaining=cooldown_remaining,
             consecutive_failures=record.consecutive_failures,
             last_error=record.last_error,
+            quota=quota,
+            quota_used=quota_used,
+            quota_resets_at=quota_resets_at,
         )

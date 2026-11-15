@@ -6,6 +6,45 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-15
+
+SeekRelay stays a search layer: this release adds a provider, counts credits and keeps the
+cache across restarts. `extract` is frozen as it is (Tavily only).
+
+### Added
+- `ExaProvider` (`EXA_API_KEY`): search by meaning over Exa's own index. Snippets come from
+  Exa's highlights, which the search price includes; full page text is never requested.
+  Domain filters are native (subdomains included) and checked again on the client side.
+- Monthly quotas: `SeekRelay(quotas={"tavily": 1000})` or `SEEKRELAY_QUOTA_<NAME>`. The relay
+  counts what each successful call costs in the provider's units (Tavily: 1 or 2 credits per
+  search, 1 per 5 extracted pages; Brave and Exa: 1 per request; SearXNG: free). At 80% it
+  sends the new `quota_low` event (warning) once per period; at 100% it skips the provider
+  until the period ends (`quota_stop=False` only warns). `quota_reset_day` /
+  `SEEKRELAY_QUOTA_RESET_DAY` sets the day the periods start (00:00 UTC).
+- `await relay.sync_quotas()` raises the count to what providers that report usage say was
+  spent (Tavily, `GET /usage`); a lower number is ignored because Tavily's lags behind.
+  `SearchProvider.fetch_usage()`,
+  `search_credits()` and `extract_credits()` let custom providers do the same.
+- `cache_path` / `SEEKRELAY_CACHE_PATH`: a SQLite file (standard library, no new dependency)
+  for the search cache and the quota counts, shared by processes and kept across restarts.
+  It is created with permissions `0600`, used from a worker thread, and a file that cannot be
+  used is reported once while the relay goes on without it.
+- `ProviderStats.credits_used`; `ProviderStatus.quota`, `quota_used`, `quota_left` and
+  `quota_resets_at`; `RelayEvent.credits` and `quota`. `seekrelay providers` shows the quota.
+- `SearchResponse.from_dict()`, `SearchResult.from_dict()` and `ProviderAttempt.from_dict()`.
+- `SEEKRELAY_FALLBACK_ON_EMPTY` for the existing `fallback_on_empty`.
+
+### Changed
+- The default provider order is `tavily,brave,exa,searxng`; Exa takes part only with a key.
+- A base URL that carries an API key (Tavily, Brave, Exa) must use `https`; plain `http` is
+  accepted only for `localhost`, `127.x.x.x` and `::1`. A SearXNG `Authorization` header sent
+  over plain `http` to another host is logged at `WARNING`.
+
+### Fixed
+- `from_env()` checks every setting before it opens an HTTP client, and closes the providers
+  it built if the relay cannot be created.
+- `RetryPolicy` with thousands of attempts no longer ends in `OverflowError`.
+
 ## [0.3.0] - 2026-11-10
 
 ### Added

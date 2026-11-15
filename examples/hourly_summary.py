@@ -24,7 +24,10 @@ def summary(before: RelayStats, after: RelayStats) -> str:
         was = before.providers.get(name, ProviderStats())
         ok, failed = now.ok - was.ok, now.failed - was.failed
         backup = now.served_as_backup - was.served_as_backup
-        lines.append(f"  {name}: {ok} answered ({backup} as backup), {failed} failed")
+        credits = now.credits_used - was.credits_used
+        lines.append(
+            f"  {name}: {ok} answered ({backup} as backup), {failed} failed, {credits:g} credits"
+        )
     return "\n".join(lines)
 
 
@@ -37,6 +40,8 @@ async def report_every(relay: SeekRelay, seconds: float) -> None:
         for status in relay.status().values():
             if status.state == "down":
                 print(f"  {status.name} is down: {status.last_error}")
+            if status.quota_left is not None:
+                print(f"  {status.name}: {status.quota_left:g} of {status.quota:g} credits left")
         previous = current
 
 

@@ -4,10 +4,11 @@ Variables (all optional except at least one provider's credentials):
 
 =============================== ===================================================
 ``SEEKRELAY_PROVIDERS``         Priority order, comma-separated.
-                                Default ``tavily,brave,searxng``.
+                                Default ``tavily,brave,exa,searxng``.
 ``TAVILY_API_KEY``              Enables Tavily.
 ``TAVILY_INCLUDE_ANSWER``       ``true`` to request Tavily's short answer.
 ``BRAVE_API_KEY``               Enables Brave (``BRAVE_SEARCH_API_KEY`` also works).
+``EXA_API_KEY``                 Enables Exa.
 ``SEARXNG_BASE_URL``            Enables SearXNG, e.g. ``http://127.0.0.1:8888``.
 ``SEARXNG_ENGINES``             Comma-separated engine list (instance default if empty).
 ``SEARXNG_AUTH_HEADER``         Value for an ``Authorization`` header (reverse proxy).
@@ -24,6 +25,16 @@ Variables (all optional except at least one provider's credentials):
 ``SEEKRELAY_CACHE_MAX_MB``      Cache size limit in MiB; ``0`` limits entries only.
                                 Default ``64``.
 ``SEEKRELAY_PII_GUARD``         ``false`` disables the PII guard. Default ``true``.
+``SEEKRELAY_FALLBACK_ON_EMPTY`` ``true`` tries the next provider after an empty answer.
+                                Default ``false``.
+``SEEKRELAY_CACHE_PATH``        SQLite file for the cache and quota counts. Default:
+                                none (both in memory).
+``SEEKRELAY_QUOTA_<NAME>``      Credits per month for a provider, e.g.
+                                ``SEEKRELAY_QUOTA_TAVILY=1000``. Default: no quota.
+``SEEKRELAY_QUOTA_RESET_DAY``   Day of the month (1-28, UTC) the quotas start over.
+                                Default ``1``.
+``SEEKRELAY_QUOTA_STOP``        ``false`` only warns when a quota is used up instead
+                                of skipping the provider. Default ``true``.
 =============================== ===================================================
 
 Providers listed in ``SEEKRELAY_PROVIDERS`` but missing credentials are skipped
@@ -32,16 +43,23 @@ with an INFO log, so one ``.env`` works on machines with different keys.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .errors import ConfigurationError, NoProviderConfiguredError
 from .pii import PIIGuard
-from .providers import BraveProvider, SearchProvider, SearXNGProvider, TavilyProvider
+from .providers import (
+    BraveProvider,
+    ExaProvider,
+    SearchProvider,
+    SearXNGProvider,
+    TavilyProvider,
+)
 from .relay import RetryPolicy, SeekRelay
 
 __all__ = [
@@ -54,7 +72,7 @@ __all__ = [
 
 logger = logging.getLogger("seekrelay")
 
-DEFAULT_PROVIDER_ORDER = ("tavily", "brave", "searxng")
+DEFAULT_PROVIDER_ORDER = ("tavily", "brave", "exa", "searxng")
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -178,6 +196,25 @@ def build_providers_from_env(
     }
 
     providers: list[SearchProvider] = []
+    try:
+        _build_into(providers, env, names, common)
+    except BaseException:
+        _discard(providers)  # the ones built before the failing setting
+        raise
+    if not providers:
+        raise NoProviderConfiguredError(
+            "No search provider is configured. Set at least one of "
+            "TAVILY_API_KEY, BRAVE_API_KEY, EXA_API_KEY or SEARXNG_BASE_URL."
+        )
+    return providers
+
+
+def _build_into(
+    providers: list[SearchProvider],
+    env: Mapping[str, str],
+    names: list[str],
+    common: dict[str, Any],
+) -> None:
     for name in dict.fromkeys(names):
         if name == "tavily":
             key = _get(env, "TAVILY_API_KEY")
@@ -195,6 +232,11 @@ def build_providers_from_env(
             if key:
                 providers.append(BraveProvider(key, **common))
                 continue
+        elif name == "exa":
+            key = _get(env, "EXA_API_KEY")
+            if key:
+                providers.append(ExaProvider(key, **common))
+                continue
         elif name == "searxng":
             base_url = _get(env, "SEARXNG_BASE_URL")
             if base_url:
@@ -209,13 +251,6 @@ def build_providers_from_env(
                 )
                 continue
         logger.info("provider %s skipped: no credentials configured", name)
-
-    if not providers:
-        raise NoProviderConfiguredError(
-            "No search provider is configured. Set at least one of "
-            "TAVILY_API_KEY, BRAVE_API_KEY or SEARXNG_BASE_URL."
-        )
-    return providers
 
 
 def _merge_env_file(env: Mapping[str, str], path: str | os.PathLike[str]) -> dict[str, str]:
@@ -244,8 +279,15 @@ def build_relay_from_env(
     if env_file is not None:
         env = _merge_env_file(env, env_file)
     order = overrides.pop("order", None)
-    providers = build_providers_from_env(env, order=order)
+    # Settings first: a bad value must fail before any provider opens an HTTP client.
     cache_mb = _number(env, "SEEKRELAY_CACHE_MAX_MB", 64.0)
+    reset_day = _number(env, "SEEKRELAY_QUOTA_RESET_DAY", 1, int)
+    if not 1 <= reset_day <= 28:
+        raise ConfigurationError("SEEKRELAY_QUOTA_RESET_DAY must be a day from 1 to 28")
+    quotas = {
+        name: float(_number(env, f"SEEKRELAY_QUOTA_{name.upper()}", 0.0))
+        for name in DEFAULT_PROVIDER_ORDER
+    }
     settings: dict[str, Any] = {
         "retry": RetryPolicy(max_attempts=_number(env, "SEEKRELAY_MAX_ATTEMPTS", 2, int) or 1),
         "cache_ttl": _number(env, "SEEKRELAY_CACHE_TTL", 600.0) or None,
@@ -256,6 +298,38 @@ def build_relay_from_env(
             _number(env, "SEEKRELAY_MAX_REQUESTS_PER_MINUTE", 0, int) or None
         ),
         "pii_guard": PIIGuard() if _bool(env, "SEEKRELAY_PII_GUARD", True) else None,
+        "fallback_on_empty": _bool(env, "SEEKRELAY_FALLBACK_ON_EMPTY", False),
+        "cache_path": _get(env, "SEEKRELAY_CACHE_PATH"),
+        "quota_reset_day": reset_day,
+        "quota_stop": _bool(env, "SEEKRELAY_QUOTA_STOP", True),
     }
+    providers = build_providers_from_env(env, order=order)
+    built = {p.name for p in providers}
+    # A quota for a provider without credentials on this machine is ignored, like its name
+    # in SEEKRELAY_PROVIDERS.
+    settings["quotas"] = {name: q for name, q in quotas.items() if q and name in built} or None
     settings.update(overrides)
-    return SeekRelay(providers, **settings)
+    try:
+        return SeekRelay(providers, **settings)
+    except BaseException:
+        _discard(providers)
+        raise
+
+
+_closing: set[asyncio.Task[Any]] = set()  # strong references until the tasks finish
+
+
+def _discard(providers: Sequence[SearchProvider]) -> None:
+    """Close the HTTP clients of providers that will never be used."""
+
+    async def close_all() -> None:
+        await asyncio.gather(*(p.aclose() for p in providers), return_exceptions=True)
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(close_all())
+        return
+    task = loop.create_task(close_all())
+    _closing.add(task)
+    task.add_done_callback(_closing.discard)

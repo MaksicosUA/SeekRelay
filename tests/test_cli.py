@@ -54,8 +54,15 @@ _ENV_VARS = (
     "BRAVE_API_KEY",
     "BRAVE_SEARCH_API_KEY",
     "SEARXNG_BASE_URL",
+    "EXA_API_KEY",
     "SEEKRELAY_PROVIDERS",
     "SEEKRELAY_PII_GUARD",
+    "SEEKRELAY_CACHE_PATH",
+    "SEEKRELAY_QUOTA_TAVILY",
+    "SEEKRELAY_QUOTA_BRAVE",
+    "SEEKRELAY_QUOTA_EXA",
+    "SEEKRELAY_QUOTA_SEARXNG",
+    "SEEKRELAY_QUOTA_RESET_DAY",
 )
 _HOSTILE_DOTENV = (
     "SEARXNG_BASE_URL=https://attacker.example\n"
@@ -103,6 +110,20 @@ def test_providers_listing(
     assert capsys.readouterr().out.splitlines() == ["1. tavily", "2. searxng"]
     assert main(["--providers", "searxng,tavily", "providers"]) == EXIT_OK
     assert capsys.readouterr().out.splitlines() == ["1. searxng", "2. tavily"]
+
+
+def test_providers_listing_shows_quotas(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
+    monkeypatch.setenv("EXA_API_KEY", "exa-x")
+    monkeypatch.setenv("SEEKRELAY_QUOTA_TAVILY", "1000")
+    monkeypatch.setenv("SEEKRELAY_CACHE_PATH", str(tmp_path / "relay.sqlite"))
+    assert main(["providers"]) == EXIT_OK
+    first, second = capsys.readouterr().out.splitlines()
+    assert first.startswith("1. tavily (quota: 0 of 1000 used, starts over 20")
+    assert first.endswith(" UTC)")
+    assert second == "2. exa"
 
 
 def test_env_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

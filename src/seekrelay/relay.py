@@ -4,14 +4,16 @@ Request flow (see docs/ARCHITECTURE.md):
 
 1. Build and validate a :class:`SearchQuery`.
 2. PII guard: reject queries containing personal data before any network call.
-3. Cache lookup (identical query within the TTL).
+3. Cache lookup (identical query within the TTL): memory first, then the cache file if one
+   is set.
 4. Rate limit, if one is set: refuse the call without sending anything.
 5. Try providers in order. Each provider gets ``RetryPolicy.max_attempts`` attempts for
    retryable errors (5xx, 429, connection errors; not timeouts). Quota/auth failures put the
-   provider into cooldown and the relay falls back to the next provider. The whole call
-   stays within ``time_budget``.
-6. De-duplicate results, store in cache, return the response together with the list
-   of failed attempts (so callers can see that a fallback happened).
+   provider into cooldown and the relay falls back to the next provider; so does a monthly
+   quota set with ``quotas`` once it is used up. The whole call stays within ``time_budget``.
+6. Count the credits the answer cost, de-duplicate results, store in cache, return the
+   response together with the list of failed attempts (so callers can see that a fallback
+   happened).
 
 Along the way the relay counts what happened (:meth:`SeekRelay.stats`, :meth:`SeekRelay.status`)
 and, with ``on_event``, reports each step as a :class:`~seekrelay.events.RelayEvent`.
@@ -22,6 +24,8 @@ from __future__ import annotations
 import asyncio
 import enum
 import functools
+import hashlib
+import json
 import logging
 import os
 import random
@@ -68,7 +72,9 @@ from .models import (
     validate_public_url,
 )
 from .pii import PIIGuard
-from .providers.base import CALL_DEADLINE, SearchProvider
+from .providers.base import CALL_DEADLINE, ProviderUsage, SearchProvider
+from .quota import QuotaBook
+from .store import DiskStore
 
 __all__ = [
     "DEFAULT_CACHE_MAX_BYTES",
@@ -132,7 +138,8 @@ class RetryPolicy:
         """Seconds to wait after the ``attempt``-th failed attempt (1-based)."""
         if retry_after is not None:
             return min(max(retry_after, 0.0), self.max_delay)
-        delay = self.base_delay * 2.0 ** (attempt - 1)
+        # The exponent is capped: 2.0 ** 1024 overflows, and max_delay caps the result anyway.
+        delay = self.base_delay * 2.0 ** min(attempt - 1, 64)
         if self.jitter:
             delay *= 1 + random.uniform(-self.jitter, self.jitter)
         return min(max(delay, 0.0), self.max_delay)
@@ -214,7 +221,18 @@ class SeekRelay:
         on_event: A plain function that receives a :class:`~seekrelay.events.RelayEvent`
             for each step (see docs/MONITORING.md). It runs inside the call, so it must
             return quickly; an error in it is logged once and never breaks the call.
-        sleep, clock: Injection points for tests.
+        cache_path: A SQLite file for the search cache and the quota counts, shared by
+            processes and kept across restarts. It is created with permissions ``0600``
+            because it holds queries and results. ``None`` (default) keeps both in memory.
+            The disk cache follows ``cache_ttl`` and ``cache_max_bytes``.
+        quotas: Credits per month for each provider, by name, e.g. ``{"tavily": 1000}``,
+            in the provider's own units. The relay counts what successful calls cost and
+            sends ``quota_low`` at 80%. Providers without an entry are not limited.
+        quota_reset_day: Day of the month (1-28, at 00:00 UTC) on which the quotas start
+            over. Set it to the day your plan renews.
+        quota_stop: Skip a provider whose quota is used up until the next period, so the
+            next one answers (default). ``False`` only counts and warns.
+        sleep, clock, wall_clock: Injection points for tests.
 
     Use either the async API (``await search(...)``) or the sync API
     (``search_sync(...)``) on one instance, not both.
@@ -235,8 +253,13 @@ class SeekRelay:
         time_budget: float | None = DEFAULT_TIME_BUDGET,
         max_requests_per_minute: int | None = None,
         on_event: EventHandler | None = None,
+        cache_path: str | os.PathLike[str] | None = None,
+        quotas: Mapping[str, float] | None = None,
+        quota_reset_day: int = 1,
+        quota_stop: bool = True,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         providers = list(providers)
         if not providers:
@@ -253,6 +276,9 @@ class SeekRelay:
             raise ValueError("max_requests_per_minute must be at least 1 (or None for no limit)")
         if cache_max_bytes is not None and cache_max_bytes < 1:
             raise ValueError("cache_max_bytes must be positive (or None for no limit)")
+        unknown = sorted(set(quotas or {}) - set(names))
+        if unknown:
+            raise ConfigurationError(f"Quotas for unknown providers: {', '.join(unknown)}")
 
         self._providers = providers
         self._retry = retry or RetryPolicy()
@@ -283,6 +309,18 @@ class SeekRelay:
         self._clock = clock
         self._cooldown_until: dict[str, float] = {}
         self._monitor = Monitor(names, clock)
+        self._wall_clock = wall_clock
+        self._cache_ttl = cache_ttl
+        self._cache_max_bytes = cache_max_bytes
+        self._store = DiskStore(cache_path) if cache_path is not None else None
+        self._disk_cache = self._store if self._cache is not None else None
+        self._quota = (
+            QuotaBook(quotas, reset_day=quota_reset_day, store=self._store, wall_clock=wall_clock)
+            if quotas
+            else None
+        )
+        self._quota_stop = quota_stop
+        self._quota_paused: set[str] = set()  # providers whose cooldown is a used-up quota
         self._sync_loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
 
@@ -327,19 +365,69 @@ class SeekRelay:
         self._cooldown_until.clear()
 
     def clear_cache(self) -> None:
+        """Empty the cache, the cache file included (quota counts stay)."""
         if self._cache is not None:
             self._cache.clear()
+        if self._disk_cache is not None:
+            self._disk_cache.cache_clear()
 
     def stats(self) -> RelayStats:
         """A snapshot of the counters since the relay was created (see docs/MONITORING.md)."""
         return self._monitor.stats()
 
     def status(self) -> dict[str, ProviderStatus]:
-        """The state of each provider right now, in priority order."""
-        return {
-            p.name: self._monitor.status(p.name, self.cooldown_remaining(p.name))
-            for p in self._providers
-        }
+        """The state of each provider right now, in priority order.
+
+        With ``quotas`` the counts come from memory: another process that shares the cache
+        file shows up here after this relay's next call or :meth:`sync_quotas`.
+        """
+        statuses = {}
+        for p in self._providers:
+            quota: dict[str, float] = {}
+            if self._quota is not None and self._quota.has(p.name):
+                quota = {
+                    "quota": self._quota.limit(p.name),
+                    "quota_used": self._quota.used(p.name),
+                    "quota_resets_at": self._quota.resets_at(),
+                }
+            statuses[p.name] = self._monitor.status(
+                p.name, self.cooldown_remaining(p.name), **quota
+            )
+        return statuses
+
+    async def sync_quotas(self) -> dict[str, ProviderUsage]:
+        """Raise the count to what providers that report usage (Tavily) say was spent: credits
+        the same key spent elsewhere, or in a run without the cache file.
+
+        A lower number than the relay's own count is ignored: Tavily's ``/usage`` lagged
+        behind by minutes in the live check, and taking it would undo credits really spent.
+        Only providers with a quota are asked. A provider's own billing period may start on
+        another day than ``quota_reset_day``; set that day to match. A provider that fails
+        to answer keeps the count (logged at WARNING).
+
+        Returns:
+            What each provider that answered reported.
+        """
+        self._ensure_open()
+        reported: dict[str, ProviderUsage] = {}
+        if self._quota is None:
+            return reported
+        for provider in self._providers:
+            if not self._quota.has(provider.name):
+                continue
+            try:
+                usage = await provider.fetch_usage()
+            except ProviderError as exc:
+                logger.warning(
+                    "provider %s did not report its usage: %s", provider.name, type(exc).__name__
+                )
+                continue
+            if usage is None:
+                continue
+            reported[provider.name] = usage
+            used, warn = await self._quota.raise_to(provider.name, usage.used)
+            self._quota_reached(provider, "search", used, warn)
+        return reported
 
     def __repr__(self) -> str:
         return f"SeekRelay(providers={self.provider_names!r})"
@@ -390,6 +478,9 @@ class SeekRelay:
 
         if self._cache is not None:
             cached = self._cache.get(search_query)
+            if cached is None and self._disk_cache is not None:
+                # Not copied into memory: the entry there would live a full TTL longer.
+                cached = await self._disk_get(search_query)
             if cached is not None:
                 logger.debug("cache hit for %r", search_query.text)
                 self._monitor.cache_hits += 1
@@ -416,9 +507,7 @@ class SeekRelay:
         empty_response: SearchResponse | None = None
         deadline = self._deadline(budget)
         for provider in self._providers:
-            if self._skip_if_cooling_down(provider, attempts) or self._skip_if_out_of_time(
-                provider, deadline, budget, attempts
-            ):
+            if self._skip(provider, "search", deadline, budget, attempts):
                 continue
             response = await self._call_provider(
                 provider,
@@ -433,6 +522,9 @@ class SeekRelay:
 
             response.results = dedupe_results(response.results)
             self._succeeded(provider, "search", response.latency_ms, backup=bool(attempts))
+            await self._spend(
+                provider, "search", functools.partial(provider.search_credits, search_query)
+            )
             if not response.results and self._fallback_on_empty:
                 attempts.append(
                     ProviderAttempt(provider.name, "EmptyResult", "provider returned no results")
@@ -443,9 +535,10 @@ class SeekRelay:
             response.attempts = tuple(attempts)
             if self._cache is not None and response.results:
                 # Store a private copy: callers may mutate the response they receive.
-                self._cache.set(
-                    search_query, replace(response, results=list(response.results), attempts=())
-                )
+                stored = replace(response, results=list(response.results), attempts=())
+                self._cache.set(search_query, stored)
+                if self._disk_cache is not None:
+                    await self._disk_set(search_query, stored)
             if attempts:
                 logger.info("search served by %s after fallback", provider.name)
                 self._emit("fallback", "search", provider=provider.name)
@@ -522,9 +615,7 @@ class SeekRelay:
         self._take_rate_limit("extract")
         attempts: list[ProviderAttempt] = []
         for provider in capable:
-            if self._skip_if_cooling_down(provider, attempts) or self._skip_if_out_of_time(
-                provider, deadline, budget, attempts
-            ):
+            if self._skip(provider, "extract", deadline, budget, attempts):
                 continue
             response = await self._call_provider(
                 provider,
@@ -537,6 +628,11 @@ class SeekRelay:
             if response is None:
                 continue
             self._succeeded(provider, "extract", response.latency_ms, backup=bool(attempts))
+            await self._spend(
+                provider,
+                "extract",
+                functools.partial(provider.extract_credits, response, advanced=advanced),
+            )
             if response.batch_error is not None:
                 # Some batches failed; an exhausted quota there must still pause the provider.
                 self._batch_failed(provider, response.batch_error)
@@ -569,6 +665,163 @@ class SeekRelay:
         if budget is None:
             return None
         return asyncio.get_running_loop().time() + budget
+
+    def _skip(
+        self,
+        provider: SearchProvider,
+        operation: Operation,
+        deadline: float | None,
+        budget: float | None,
+        attempts: list[ProviderAttempt],
+    ) -> bool:
+        """True if ``provider`` sits this call out (quota used up, cooldown, no time left)."""
+        self._lift_quota_pause(provider)
+        if (
+            self._quota is not None
+            and self._quota_stop
+            and self._quota.has(provider.name)
+            and self._quota.exhausted(provider.name)
+            and self.cooldown_remaining(provider.name) <= 0
+        ):
+            # Used up before this relay knew: a restart, another process, sync_quotas.
+            self._pause_for_quota(provider, operation, self._quota.used(provider.name))
+        return self._skip_if_cooling_down(provider, attempts) or self._skip_if_out_of_time(
+            provider, deadline, budget, attempts
+        )
+
+    def _lift_quota_pause(self, provider: SearchProvider) -> None:
+        """End a quota pause once the quota has room again.
+
+        The pause runs on the monotonic clock, which stops while the machine sleeps, so a new
+        period can begin before it ends; ``sync_quotas()`` can also lower the count.
+        """
+        if (
+            provider.name in self._quota_paused
+            and self._quota is not None
+            and not self._quota.exhausted(provider.name)
+        ):
+            self._quota_paused.discard(provider.name)
+            self._cooldown_until.pop(provider.name, None)
+
+    async def _spend(
+        self, provider: SearchProvider, operation: Operation, price: Callable[[], float]
+    ) -> None:
+        """Count what a successful call cost; warn and pause when a quota runs low or out."""
+        try:
+            credits = float(price())
+        except Exception:
+            # A custom provider's price list must not fail a call that already succeeded.
+            logger.warning("provider %s could not price a call; counted as 0", provider.name)
+            logger.debug("traceback of that error", exc_info=True)
+            return
+        if not credits > 0:  # also NaN
+            return
+        self._monitor.spent(provider.name, credits)
+        if self._quota is None or not self._quota.has(provider.name):
+            return
+        used, warn = await self._quota.add(provider.name, credits)
+        self._quota_reached(provider, operation, used, warn)
+
+    def _quota_reached(
+        self, provider: SearchProvider, operation: Operation, used: float, warn: bool
+    ) -> None:
+        assert self._quota is not None
+        limit = self._quota.limit(provider.name)
+        if warn:
+            logger.warning(
+                "provider %s has used %.0f of %.0f credits this month", provider.name, used, limit
+            )
+            self._emit("quota_low", operation, provider=provider.name, credits=used, quota=limit)
+        if (
+            self._quota_stop
+            and used >= limit
+            # Not again while paused to the end of the period (1 s: two clocks are compared).
+            and self.cooldown_remaining(provider.name) < self._quota.seconds_to_reset() - 1.0
+        ):
+            self._pause_for_quota(provider, operation, used)
+
+    def _pause_for_quota(self, provider: SearchProvider, operation: Operation, used: float) -> None:
+        """Skip ``provider`` until its quota period ends: a cooldown with a known end."""
+        assert self._quota is not None
+        seconds = self._quota.seconds_to_reset()
+        limit = self._quota.limit(provider.name)
+        self._cooldown_until[provider.name] = self._clock() + seconds
+        self._quota_paused.add(provider.name)
+        logger.warning(
+            "provider %s used its quota (%.0f of %.0f); skipped for %.0fs, until the next period",
+            provider.name,
+            used,
+            limit,
+            seconds,
+        )
+        self._emit(
+            "cooldown",
+            operation,
+            provider=provider.name,
+            error="QuotaExceededError",
+            seconds=seconds,
+            credits=used,
+            quota=limit,
+        )
+        if self._monitor.paused(provider.name):
+            self._emit(
+                "provider_down",
+                operation,
+                provider=provider.name,
+                error="QuotaExceededError",
+                credits=used,
+                quota=limit,
+            )
+
+    @staticmethod
+    def _disk_key(query: SearchQuery) -> str:
+        # A hash, so the key column does not hold the query text (the value still does).
+        text = json.dumps(query.to_dict(), sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    async def _disk_get(self, query: SearchQuery) -> SearchResponse | None:
+        assert self._disk_cache is not None
+        try:
+            value = await asyncio.to_thread(
+                self._disk_cache.cache_get,
+                self._disk_key(query),
+                self._wall_clock(),
+                self._cache_ttl,
+            )
+            if value is None:
+                return None
+            # Whatever another process or version wrote: anything wrong in it is a miss.
+            response = SearchResponse.from_dict(json.loads(value))
+        except Exception:
+            logger.debug("unreadable entry in the cache file, ignored", exc_info=True)
+            return None
+        if response.query != query:  # a hash collision, or an entry written by hand
+            return None
+        return response
+
+    async def _disk_set(self, query: SearchQuery, response: SearchResponse) -> None:
+        assert self._disk_cache is not None and self._cache_ttl
+        try:
+            data = response.to_dict()
+            value = json.dumps(data, ensure_ascii=False)
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                # A lone surrogate (a snippet cut through an emoji) cannot be stored as UTF-8.
+                value = json.dumps(data)
+            await asyncio.to_thread(
+                functools.partial(
+                    self._disk_cache.cache_set,
+                    self._disk_key(query),
+                    value,
+                    now=self._wall_clock(),
+                    ttl=self._cache_ttl,
+                    max_bytes=self._cache_max_bytes,
+                )
+            )
+        except Exception:
+            # The answer is already in hand; a cache write must never cost the caller it.
+            logger.debug("could not write to the cache file", exc_info=True)
 
     def _take_rate_limit(self, operation: Operation) -> None:
         if self._limiter is None:
@@ -793,7 +1046,11 @@ class SeekRelay:
         seconds = self._cooldown_for(exc)
         if seconds is None:
             return False
-        self._cooldown_until[provider.name] = self._clock() + seconds
+        until = self._clock() + seconds
+        if until > self._cooldown_until.get(provider.name, 0.0):
+            # Never shorten a longer pause (a used-up quota) with an error of a call in flight.
+            self._cooldown_until[provider.name] = until
+            self._quota_paused.discard(provider.name)
         self._emit(
             "cooldown", operation, provider=provider.name, error=type(exc).__name__, seconds=seconds
         )
@@ -890,6 +1147,8 @@ class SeekRelay:
             return
         self._closed = True
         await asyncio.gather(*(p.aclose() for p in self._providers), return_exceptions=True)
+        if self._store is not None:
+            await asyncio.to_thread(self._store.close)
 
     def close(self) -> None:
         """Close providers when the sync API was used."""

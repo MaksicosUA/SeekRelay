@@ -23,13 +23,18 @@ flowchart LR
     SR --> Cache[TTLCache]
     SR --> RP[RetryPolicy]
     SR --> Mon["Monitor<br/>stats() / status()"]
+    SR --> Quota["QuotaBook<br/>credits per month"]
+    Cache -.-> Store
+    Quota -.-> Store[("DiskStore<br/>SQLite file, optional")]
     SR -.->|on_event| App
     SR --> P1[TavilyProvider]
     SR --> P2[BraveProvider]
+    SR --> P4[ExaProvider]
     SR --> P3[SearXNGProvider]
-    P1 & P2 & P3 --> Base["SearchProvider (base)<br/>httpx + error mapping"]
+    P1 & P2 & P4 & P3 --> Base["SearchProvider (base)<br/>httpx + error mapping"]
     Base -->|HTTPS| Tavily[(api.tavily.com)]
     Base -->|HTTPS| Brave[(api.search.brave.com)]
+    Base -->|HTTPS| Exa[(api.exa.ai)]
     Base -->|HTTP on localhost| SX[(SearXNG)]
 ```
 
@@ -44,6 +49,8 @@ flowchart LR
 | `pii.py` | Detects e-mails, Luhn-valid card numbers, mod-97-valid IBANs, Ukrainian tax numbers and secrets (phones optional) |
 | `_text.py` | The characters that must not reach a terminal or a model; used by rendering, the CLI, logging and the guard |
 | `cache.py` | In-memory TTL + LRU cache, limited by entries and by estimated size |
+| `store.py` | Optional SQLite file (`cache_path`): the search cache on disk and the quota counts, shared by processes; used through `asyncio.to_thread` |
+| `quota.py` | Credits per provider in the current month and the periods they reset in |
 | `config.py` | Build providers/relay from environment variables; minimal `.env` reader |
 | `cli.py` | `seekrelay` command |
 
@@ -60,7 +67,7 @@ sequenceDiagram
     alt personal data found
         G-->>C: QueryRejectedError (nothing was sent)
     end
-    G->>G: cache lookup
+    G->>G: cache lookup (memory, then the cache file)
     alt cache hit
         G-->>C: SearchResponse(from_cache=True)
     end
@@ -68,11 +75,12 @@ sequenceDiagram
         G-->>C: LimitExceededError (nothing was sent)
     end
     loop providers in priority order
-        alt provider in cooldown
+        alt provider in cooldown, or its monthly quota used up
             G->>G: record attempt "Cooldown", skip
         else
             G->>P: search(query)  [up to max_attempts for retryable errors]
             alt success
+                G->>G: count credits (quota_low at 80%, pause at 100%)
                 G->>G: de-duplicate, cache if non-empty
                 G-->>C: SearchResponse(attempts = earlier failures)
             else auth / quota error
@@ -162,6 +170,10 @@ a query with an e-mail address, so `PIIGuard` is the layer that stops it.
 | `SearchQuery` is frozen and hashable | It doubles as the cache key; validation happens once, at construction |
 | Normalised fields only (`title`, `url`, `snippet`, `score`, `published_at`, `raw_content`, `source_engines`) | Enough for ranking and prompting; provider-specific extras stay out of the contract |
 | First successful provider wins, no result fusion | Predictable cost: one paid call per search. Fusion is a possible later feature |
+| Search only; `extract` frozen | Finding links and reading pages are different jobs. Extraction needs browsers, crawling and often a model, and dedicated tools do it better; `extract` stays as it is for compatibility |
+| Quotas counted by the relay, not read from each provider | Few APIs report usage, and asking before every call would double the requests. The estimate is per process and per file; `sync_quotas()` raises it where the provider reports more (never lowers it: Tavily's numbers lag) |
+| A used-up quota is a cooldown until the period ends | The same skip, events and `status()` as any other pause, with a known end; no second mechanism |
+| The disk cache is SQLite from the standard library | No dependency, one file, safe for several processes (WAL, `BEGIN IMMEDIATE`); a Redis client would be a dependency for everyone |
 | Domain filters enforced client-side for Brave/SearXNG | Their operators are best effort; the client-side filter guarantees correctness. The provider over-fetches 20 results so enough survive |
 | SearXNG "0 results + unresponsive engines" is an error | Returning an empty list would stop the fallback chain although the real cause is upstream CAPTCHAs/timeouts |
 | Only non-empty responses are cached | An empty answer is often transient |
@@ -182,8 +194,10 @@ a query with an e-mail address, so `PIIGuard` is the layer that stops it.
 (`asyncio.gather`). Each provider shares one `httpx.AsyncClient` connection pool and lets
 `max_concurrency` requests (8) run at once; the rest wait for a slot. The cache, cooldown
 state and counters are plain dictionaries mutated without awaits in between, so no
-locking is needed within one loop. Do not share one relay between threads or
-event loops; create one per loop.
+locking is needed within one loop. The cache file and the quota counts are the exception:
+they are read and written in a worker thread (`asyncio.to_thread`) under one lock, and
+SQLite transactions keep several processes that share the file apart. Do not share one
+relay between threads or event loops; create one per loop.
 
 ## Extension points
 
@@ -192,5 +206,8 @@ event loops; create one per loop.
   to a provider; injected clients are not closed by the provider.
 * Custom PII rules: pass a configured `PIIGuard`, or `pii_guard=None` and check
   upstream.
-* Shared cache: the relay only needs `get(key)` / `set(key, value)`; a Redis-backed
-  variant can replace `TTLCache` in a later version.
+* Shared cache: `cache_path` gives processes on one machine a common cache file. Across
+  machines the relay would need another store; a Redis-backed variant is a possible later
+  addition.
+* Prices: `search_credits()`, `extract_credits()` and `fetch_usage()` on a provider (see
+  [EXTENDING.md](EXTENDING.md#price-list)).

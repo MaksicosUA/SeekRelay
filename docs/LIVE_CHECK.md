@@ -225,3 +225,26 @@ one fallback.
 | A local server that never answers, a working one behind it, `timeout=1` | 0.2.1: answer after 2.53 s (the hung request was retried); 0.3.0: after 1.00 s | as designed |
 | 100,000 searches with 202,000 events (fake providers) | Live objects unchanged, peak memory +0.1 MiB | as designed |
 
+## Run of 2026-11-15: quotas and the cache file, before the 0.4.0 release
+
+| | |
+|---|---|
+| Service | Tavily API, free "Researcher" plan; Exa API, free tier; an offline stand-in as the backup provider |
+| Client | The working tree of 0.4.0 on Python 3.12 |
+| Volume | Tavily: 2 searches (about 2 credits) and 11 calls of `GET /usage`. Exa: 4 searches and 1 request with a made-up key |
+| Not covered | The Brave Search API (no key), SearXNG (not running) |
+
+| Check | Observed | Result |
+|---|---|---|
+| `GET /usage` | `key.limit` is `null` on this plan; `account.plan_usage` and `plan_limit` (1000) carry the numbers, which `fetch_usage()` then uses | as designed |
+| A quota one credit above the reported usage, then `sync_quotas()` | Count 4 of 5, a `quota_low` event at once (80%) | as designed |
+| One search | Answered by Tavily, then `cooldown` and `provider_down` with `QuotaExceededError`, 5 of 5, a pause of 15.2 days to the 1st | as designed |
+| The next search | Answered by the backup, attempt `Cooldown` | as designed |
+| The cache file | Permissions `0600` | as designed |
+| A new relay on the same file | Count 5 read from the file; the first query answered from the file (`from_cache=True`, no call); a new query: the pause applied again, answered by the backup | as designed |
+| `GET /usage` after the searches | Still 4 after one search and after a unique query, polled for up to 4 minutes | Tavily's usage lags. `sync_quotas()` was changed to only raise the count: taking the lower number would have undone credits really spent |
+| Exa: a plain search, 3 results | Docs, source and an article on the topic; every result had a snippet (240-1,279 characters, from highlights), a title and a `requestId`; 1.5 s | as designed |
+| Exa: `topic=news`, `time_range=week` | 3 news items, all dated within the last week | as designed |
+| Exa: `include_domains=["python.org"]` | 3 of 3 results on python.org, including the subdomains `docs.` and `discuss.` (sent as `python.org` and `*.python.org`) | as designed |
+| Exa: a made-up key | HTTP 401 -> `AuthenticationError` | as designed |
+| Exa through the CLI, `--providers exa --format llm` | Exit 0, closed wrapper, nothing on stderr, no key in any output | as designed |

@@ -6,10 +6,12 @@ The instance must allow JSON output (``search.formats`` in ``settings.yml``); se
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -29,9 +31,13 @@ from ..models import (
     optional_str,
     validate_url,
 )
-from .base import SearchProvider
+from .base import SearchProvider, is_loopback_url
 
 __all__ = ["SEARXNG_SUSPENDED_RETRY_AFTER", "SearXNGProvider"]
+
+logger = logging.getLogger("seekrelay")
+
+_SECRET_HEADERS = ("authorization", "proxy-authorization", "cookie", "x-api-key")
 
 SEARXNG_SUSPENDED_RETRY_AFTER = 180.0
 """Seconds to skip an instance that cannot answer until an engine suspension ends.
@@ -113,6 +119,18 @@ class SearXNGProvider(SearchProvider):
         self._engines = [e.strip() for e in engines or [] if e.strip()]
         self._safesearch = safesearch
         self._headers = {"Accept": "application/json", **(headers or {})}
+        if (
+            any(name.lower() in _SECRET_HEADERS for name in self._headers)
+            and urlsplit(self._base_url).scheme.lower() != "https"
+            and not is_loopback_url(self._base_url)
+        ):
+            logger.warning(
+                "searxng: an authorization header goes to the instance over plain http; "
+                "anyone on the way can read it - put the instance behind https"
+            )
+
+    def search_credits(self, query: SearchQuery) -> float:
+        return 0.0  # your own instance: nothing to pay for
 
     def build_params(self, query: SearchQuery) -> dict[str, str]:
         text = query.text

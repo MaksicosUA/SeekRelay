@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "seekrelay"
-version = "0.3.0"
-description = "One async interface for AI-agent web search: Tavily, Brave Search and self-hosted SearXNG with fallback, retries, caching and a PII guard."
+version = "0.4.0"
+description = "One async interface for AI-agent web search: Tavily, Brave Search, Exa and self-hosted SearXNG with fallback, retries, caching, monthly quotas and a PII guard."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Maksym" }]
-keywords = ["search", "web-search", "llm", "rag", "ai-agents", "tavily", "brave-search", "searxng"]
+keywords = ["search", "web-search", "llm", "rag", "ai-agents", "tavily", "brave-search", "exa", "searxng"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: AsyncIO",

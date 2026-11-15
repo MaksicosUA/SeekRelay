@@ -437,3 +437,125 @@ def test_env_file_reads_tabs_as_the_shell_does(
     path = tmp_path / "settings.env"
     path.write_text(f"{line}\n", encoding="utf-8")
     assert read_env_file(path) == expected
+
+
+# --------------------------------------------------------------------------- 0.4.0
+
+
+async def test_exa_from_env_and_in_the_default_order() -> None:
+    env = {"EXA_API_KEY": "e", "SEARXNG_BASE_URL": "http://127.0.0.1:8888", "TAVILY_API_KEY": "t"}
+    providers = build_providers_from_env(env)
+    assert [p.name for p in providers] == ["tavily", "exa", "searxng"]
+    assert isinstance(providers[1], seekrelay.ExaProvider)
+    for p in providers:
+        await p.aclose()
+
+
+def test_no_provider_message_names_exa() -> None:
+    with pytest.raises(NoProviderConfiguredError, match="EXA_API_KEY"):
+        build_providers_from_env({})
+
+
+async def test_quotas_cache_file_and_empty_fallback_from_env(tmp_path: Path) -> None:
+    env = {
+        "TAVILY_API_KEY": "t",
+        "EXA_API_KEY": "e",
+        "SEEKRELAY_QUOTA_TAVILY": "1000",
+        "SEEKRELAY_QUOTA_EXA": "1400",
+        "SEEKRELAY_QUOTA_BRAVE": "2000",  # no Brave key here: ignored
+        "SEEKRELAY_QUOTA_RESET_DAY": "12",
+        "SEEKRELAY_QUOTA_STOP": "false",
+        "SEEKRELAY_FALLBACK_ON_EMPTY": "true",
+        "SEEKRELAY_CACHE_PATH": str(tmp_path / "relay.sqlite"),
+    }
+    relay = build_relay_from_env(env)
+    assert relay._quota is not None
+    assert relay._quota.limit("tavily") == 1000
+    assert relay._quota.limit("exa") == 1400
+    assert not relay._quota.has("brave")
+    assert relay._quota._reset_day == 12
+    assert relay._quota_stop is False
+    assert relay._fallback_on_empty is True
+    assert relay._store is not None and relay._store.path == env["SEEKRELAY_CACHE_PATH"]
+    assert relay.status()["tavily"].quota == 1000
+    await relay.aclose()
+
+
+async def test_defaults_keep_everything_new_off() -> None:
+    relay = build_relay_from_env({"TAVILY_API_KEY": "t"})
+    assert relay._quota is None
+    assert relay._store is None
+    assert relay._quota_stop is True
+    assert relay._fallback_on_empty is False
+    await relay.aclose()
+
+
+@pytest.mark.parametrize("day", ["0", "29", "1.5", "x"])
+def test_bad_reset_day(day: str) -> None:
+    with pytest.raises(ConfigurationError, match="SEEKRELAY_QUOTA_RESET_DAY"):
+        build_relay_from_env({"TAVILY_API_KEY": "t", "SEEKRELAY_QUOTA_RESET_DAY": day})
+
+
+def test_bad_quota() -> None:
+    with pytest.raises(ConfigurationError, match="SEEKRELAY_QUOTA_TAVILY"):
+        build_relay_from_env({"TAVILY_API_KEY": "t", "SEEKRELAY_QUOTA_TAVILY": "lots"})
+
+
+def test_a_bad_setting_fails_before_any_client_is_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[object] = []
+    original = TavilyProvider.__init__
+
+    def spy(self: TavilyProvider, *args: object, **kwargs: object) -> None:
+        created.append(self)
+        original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(TavilyProvider, "__init__", spy)
+    with pytest.raises(ConfigurationError, match="SEEKRELAY_CACHE_MAX_MB"):
+        build_relay_from_env({"TAVILY_API_KEY": "t", "SEEKRELAY_CACHE_MAX_MB": "big"})
+    assert created == []
+
+
+def test_providers_are_closed_when_the_relay_cannot_be_built() -> None:
+    closed: list[str] = []
+    original = TavilyProvider.aclose
+
+    async def spy(self: TavilyProvider) -> None:
+        closed.append(self.name)
+        await original(self)
+
+    TavilyProvider.aclose = spy  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ValueError, match="time_budget"):
+            build_relay_from_env({"TAVILY_API_KEY": "t"}, time_budget=-1)
+    finally:
+        TavilyProvider.aclose = original  # type: ignore[method-assign]
+    assert closed == ["tavily"]
+
+
+async def test_providers_are_closed_inside_a_running_loop_too() -> None:
+    import asyncio
+
+    with pytest.raises(ValueError, match="time_budget"):
+        build_relay_from_env({"TAVILY_API_KEY": "t"}, time_budget=-1)
+    pending = list(seekrelay.config._closing)
+    assert len(pending) == 1
+    await asyncio.wait_for(asyncio.gather(*pending), 5)
+    await asyncio.sleep(0)  # the done callback
+    assert not seekrelay.config._closing
+
+
+def test_providers_built_before_a_bad_setting_are_closed() -> None:
+    closed: list[str] = []
+    original = TavilyProvider.aclose
+
+    async def spy(self: TavilyProvider) -> None:
+        closed.append(self.name)
+        await original(self)
+
+    TavilyProvider.aclose = spy  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ConfigurationError, match="SearXNG base URL"):
+            build_providers_from_env({"TAVILY_API_KEY": "t", "SEARXNG_BASE_URL": "not a url"})
+    finally:
+        TavilyProvider.aclose = original  # type: ignore[method-assign]
+    assert closed == ["tavily"]
