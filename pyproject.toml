@@ -33,7 +33,7 @@ dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
     # Pinned: formatter output (incl. Markdown code blocks) changes between minors.
-    "ruff>=0.16,<0.17",
+    "ruff>=0.16,<0.18",
     "mypy>=1.10",
 ]
 
