@@ -909,3 +909,161 @@ def test_refused_values_stay_out_of_the_error(check: Any) -> None:
     with pytest.raises(ValueError) as caught:
         check("not a url ghp_secret")
     assert "ghp_secret" not in str(caught.value)
+
+
+# --------------------------------------------------------------------------- error types
+# 0.4.1: every SearchQuery refusal is a SeekRelayError and keeps the built-in type it had,
+# so older ``except ValueError`` / ``except TypeError`` handlers still catch it.
+
+_VALUE_CASES = [
+    pytest.param({"text": ""}, id="empty-text"),
+    pytest.param({"text": "x" * 401}, id="text-too-long"),
+    pytest.param({"text": "q", "max_results": 0}, id="max-results-0"),
+    pytest.param({"text": "q", "max_results": 21}, id="max-results-21"),
+    pytest.param({"text": "q", "include_domains": ["not a domain"]}, id="bad-domain"),
+    pytest.param(
+        {"text": "q", "include_domains": ["a.com"], "exclude_domains": ["a.com"]},
+        id="domain-in-and-out",
+    ),
+    pytest.param({"text": "q", "language": "english!"}, id="bad-language"),
+    pytest.param({"text": "q", "country": "ukr"}, id="bad-country"),
+    pytest.param({"text": "q", "topic": "sports"}, id="bad-topic"),
+    pytest.param({"text": "q", "depth": "deep"}, id="bad-depth"),
+    pytest.param({"text": "q", "time_range": "decade"}, id="bad-time-range"),
+    # An enum lookup raises ValueError for any value, as in 0.4.0, so this stays one too.
+    pytest.param({"text": "q", "topic": ["news"]}, id="topic-not-a-string"),
+]
+
+_TYPE_CASES = [
+    pytest.param({"text": "q", "max_results": 1.5}, id="max-results-float"),
+    pytest.param({"text": "q", "max_results": True}, id="max-results-bool"),
+    pytest.param({"text": "q", "include_domains": "python.org"}, id="domains-as-string"),
+    pytest.param({"text": "q", "exclude_domains": b"python.org"}, id="domains-as-bytes"),
+    pytest.param({"text": "q", "include_domains": 5}, id="domains-not-iterable"),
+    # These two raised AttributeError in 0.4.0, which was a bug.
+    pytest.param({"text": "q", "include_domains": [None]}, id="none-in-domains"),
+    pytest.param({"text": "q", "language": 5}, id="language-not-a-string"),
+    pytest.param({"text": "q", "country": ["ua"]}, id="country-not-a-string"),
+]
+
+
+@pytest.mark.parametrize("kwargs", _VALUE_CASES)
+def test_a_bad_value_is_an_invalid_query_error(kwargs: dict[str, object]) -> None:
+    from seekrelay import InvalidQueryError, SeekRelayError
+
+    with pytest.raises(ValueError) as info:  # the handler of 0.4.0 still works
+        SearchQuery(**kwargs)  # type: ignore[arg-type]
+    assert isinstance(info.value, InvalidQueryError)
+    assert isinstance(info.value, SeekRelayError)
+    assert not isinstance(info.value, TypeError)
+
+
+@pytest.mark.parametrize("kwargs", _TYPE_CASES)
+def test_a_bad_type_is_a_query_type_error(kwargs: dict[str, object]) -> None:
+    from seekrelay import QueryTypeError, SeekRelayError
+
+    with pytest.raises(TypeError) as info:
+        SearchQuery(**kwargs)  # type: ignore[arg-type]
+    assert isinstance(info.value, QueryTypeError)
+    assert isinstance(info.value, SeekRelayError)
+    assert not isinstance(info.value, ValueError)  # a ValueError handler is not widened
+
+
+def test_a_bad_domain_is_not_quoted() -> None:
+    from seekrelay import InvalidQueryError
+
+    with pytest.raises(InvalidQueryError) as info:
+        SearchQuery("q", include_domains=["jane.doe private!"])
+    assert "jane" not in str(info.value)  # it may be personal data
+
+
+_PERSONAL = "person@reserved.example"
+
+
+@pytest.mark.parametrize("field", ["language", "country", "topic", "depth", "time_range"])
+def test_a_refused_value_is_not_repeated(field: str) -> None:
+    # Review of 0.4.1: the value was quoted, and the enum lookup kept it in __context__.
+    from seekrelay import InvalidQueryError
+
+    with pytest.raises(InvalidQueryError) as info:
+        SearchQuery("q", **{field: _PERSONAL})  # type: ignore[arg-type]
+    assert "reserved" not in str(info.value)
+    assert info.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["http://a.example\uff0f" + _PERSONAL, _PERSONAL, "http://[" + _PERSONAL],
+)
+def test_a_refused_domain_is_not_repeated(value: str) -> None:
+    # Review of 0.4.1: urlsplit's own error quotes the value; it was kept in the message and
+    # as __context__.
+    from seekrelay import InvalidQueryError
+    from seekrelay.models import normalize_domain
+
+    with pytest.raises(InvalidQueryError) as info:
+        SearchQuery("q", include_domains=[value])
+    assert "reserved" not in str(info.value)
+    assert info.value.__context__ is None
+    with pytest.raises(ValueError) as plain:
+        normalize_domain(value)
+    assert "reserved" not in str(plain.value)
+    assert plain.value.__context__ is None
+
+
+def test_a_domain_list_of_the_wrong_type_keeps_no_context() -> None:
+    from seekrelay import QueryTypeError
+
+    with pytest.raises(QueryTypeError) as info:
+        SearchQuery("q", include_domains=5)  # type: ignore[arg-type]
+    assert info.value.__context__ is None
+
+
+def test_domains_in_and_out_are_counted_not_named() -> None:
+    from seekrelay import InvalidQueryError
+
+    with pytest.raises(InvalidQueryError, match=r"\(1 of them\)") as info:
+        SearchQuery("q", include_domains=["jane-doe.example"], exclude_domains=["jane-doe.example"])
+    assert "jane" not in str(info.value)
+
+
+@pytest.mark.parametrize("field", ["language", "country"])
+@pytest.mark.parametrize("value", [0, 0.0, False, [], (), {}], ids=repr)
+def test_a_falsy_value_of_another_type_is_not_read_as_not_given(field: str, value: object) -> None:
+    # 0.4.0 and the first 0.4.1 draft returned None for these: `if not value` came first.
+    from seekrelay import QueryTypeError
+
+    with pytest.raises(QueryTypeError):
+        SearchQuery("q", **{field: value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", [0, False, []], ids=repr)
+def test_a_falsy_time_range_is_refused(value: object) -> None:
+    from seekrelay import InvalidQueryError
+
+    with pytest.raises(InvalidQueryError):  # a ValueError, as for every other unknown value
+        SearchQuery("q", time_range=value)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_none_and_an_empty_string_still_mean_not_given(value: str | None) -> None:
+    query = SearchQuery("q", language=value, country=value, time_range=value)
+    assert query.language is None and query.country is None and query.time_range is None
+
+
+def test_relay_search_raises_the_same_errors() -> None:
+    import asyncio
+
+    from seekrelay import InvalidQueryError, QueryTypeError, SeekRelay
+
+    from .conftest import FakeProvider
+
+    async def run() -> None:
+        relay = SeekRelay([FakeProvider("a")])
+        with pytest.raises(InvalidQueryError):
+            await relay.search("   ")
+        with pytest.raises(QueryTypeError):
+            await relay.search("q", include_domains=[None])  # type: ignore[list-item]
+        await relay.aclose()
+
+    asyncio.run(run())

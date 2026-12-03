@@ -153,12 +153,12 @@ SECRETS = {
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("contact john.doe+jobs@example.co.uk about the vacancy", ["email"]),
+        ("contact john.doe+jobs@mail.example.org about the vacancy", ["email"]),
         ("card 4111 1111 1111 1111 expired", ["payment_card"]),
         ("pay 4111-1111-1111-1111 now", ["payment_card"]),
         ("iban DE89 3704 0044 0532 0130 00 please", ["iban"]),
         ("iban GB82WEST12345698765432", ["iban"]),
-        ("send to a@b.io and 4111111111111111", ["email", "payment_card"]),
+        ("send to a@b.test and 4111111111111111", ["email", "payment_card"]),
     ],
 )
 def test_detects_personal_data(text: str, expected: list[str]) -> None:
@@ -174,7 +174,7 @@ def test_detects_personal_data(text: str, expected: list[str]) -> None:
         "serial 0000 0000 0000 0000",  # Luhn-valid but not a card
         "isbn 9780134685991 and ean 4006381333931",  # 13 digits, not cards
         "use @decorator in python",
-        "call +380 67 123 45 67",  # phones are off by default
+        "call +380 00 000 00 00",  # phones are off by default; no operator code 00: fictional
         "fastapi vs django performance benchmark",
     ],
 )
@@ -183,7 +183,7 @@ def test_ignores_ordinary_queries(text: str) -> None:
 
 
 def test_phone_detection_is_opt_in() -> None:
-    assert PIIGuard(detect_phones=True).scan("call +380 67 123 45 67") == ["phone"]
+    assert PIIGuard(detect_phones=True).scan("call +380 00 000 00 00") == ["phone"]
 
 
 def test_check_raises_without_leaking_values() -> None:
@@ -260,7 +260,7 @@ def test_query_is_decoded_like_a_url(text: str, expected: list[str]) -> None:
 def test_phone_detection_ignores_versions_and_years() -> None:
     guard = PIIGuard(detect_phones=True)
     assert guard.scan("python 3.12 2024 2025") == []
-    assert guard.scan("call (044) 123-45-67 now") == ["phone"]
+    assert guard.scan("call (044) 000-00-00 now") == ["phone"]  # no number starts with 0
 
 
 def b64(value: str) -> str:
@@ -1683,8 +1683,8 @@ def test_unicode_digits(zero: int) -> None:
 
 def test_phone_with_unicode_dashes_and_digits() -> None:
     guard = PIIGuard(detect_phones=True)
-    assert guard.scan("call (044) 123\u201345\u201367 now") == ["phone"]
-    assert guard.scan(with_digits("call 044 123 45 67 now", 0x0660)) == ["phone"]
+    assert guard.scan("call (044) 000\u201300\u201300 now") == ["phone"]
+    assert guard.scan(with_digits("call 044 000 00 00 now", 0x0660)) == ["phone"]
 
 
 def test_can_disable_tax_ids_and_secrets() -> None:
@@ -1834,13 +1834,13 @@ def test_base64_without_padding() -> None:
 
 
 def test_base64_shortest_token() -> None:
-    token = b64("a@b.cc")
+    token = b64("a@b.zz")  # zz: an ISO 3166 user-assigned code, never a top-level domain
     assert len(token) == 8
     assert PIIGuard().scan(token) == ["email"]
 
 
 def test_base64_run_with_one_character_too_many() -> None:
-    token = b64("jane@corp.exampl")  # 16 bytes, so 22 characters and two padding signs
+    token = b64("jane.d@corp.test")  # 16 bytes, so 22 characters and two padding signs
     assert PIIGuard().scan(token.rstrip("=") + "AAA") == ["email"]
 
 

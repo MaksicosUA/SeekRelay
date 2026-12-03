@@ -248,3 +248,62 @@ one fallback.
 | Exa: `include_domains=["python.org"]` | 3 of 3 results on python.org, including the subdomains `docs.` and `discuss.` (sent as `python.org` and `*.python.org`) | as designed |
 | Exa: a made-up key | HTTP 401 -> `AuthenticationError` | as designed |
 | Exa through the CLI, `--providers exa --format llm` | Exit 0, closed wrapper, nothing on stderr, no key in any output | as designed |
+
+## Run of 2026-12-03: SearXNG and Exa, before the 0.4.1 release
+
+| | |
+|---|---|
+| Instance | `deploy/searxng` from this repository, image `searxng/searxng:2026.11.18-b867c56a5`, default engines, bound to `127.0.0.1:8888` |
+| Client | The working tree of 0.4.1 on Python 3.12, cache off |
+| Machine | The same Linux workstation |
+| Volume | About 25 requests to SearXNG; Exa: 4 searches (about $0.03 at $0.007 each) |
+| Not covered | Tavily and the Brave Search API |
+
+### Fallback between SearXNG and Exa
+
+Chain `searxng,exa`, a different query each time. For an answer that is really empty, the
+`arxiv` engine was pinned and the query made of made-up words: SearXNG answered 200 with no
+results and no unresponsive engines. For an unavailable instance, nothing listened on the
+port.
+
+| Check | Observed | Result |
+|---|---|---|
+| SearXNG alone through the CLI (`--providers searxng`) | Exit 0; 10 of 10 results with valid URLs, from `duckduckgo` and `google cse`; 3 results in text form in 0.8 s | as designed |
+| Empty answer, `SEEKRELAY_FALLBACK_ON_EMPTY=false` | The empty answer is returned; Exa is not called (0 calls) | as designed |
+| Empty answer, `SEEKRELAY_FALLBACK_ON_EMPTY=true` | Answered by Exa (5 results), attempt `searxng: EmptyResult` | as designed |
+| SearXNG unavailable, `false` and `true` | Both answered by Exa (5 results) after one retry of SearXNG, 1.6-2.2 s; attempt `ProviderUnavailableError` | as designed |
+| A result URL without a host | The `brave` engine returned `http:///go/v1/...`; SeekRelay drops such results | as designed |
+
+### A Cyrillic domain filter
+
+A new measurement with a neutral site: `кц.рф` (`xn--j1ay.xn--p1ai`), the coordination
+centre that runs the `.ru` and `.рф` zones.
+
+| Check | Observed | Result |
+|---|---|---|
+| SearXNG, `site:xn--j1ay.xn--p1ai` | 29 of 45 results on the domain | punycode works |
+| SearXNG, `site:кц.рф` | 20 of 20 on the domain, while `brave` and `duckduckgo` were not answering | the Unicode spelling works on this instance too; in October, on another domain, it found 2 of 12 |
+| `include_domains=["кц.рф"]` through SeekRelay | Stored as `xn--j1ay.xn--p1ai`. SearXNG: 5 of 5 on the domain, URLs in Unicode, 0.25 s. Exa: 5 of 5, URLs in punycode, 1.2 s | as designed: the filter matches both spellings |
+
+### Hardened compose file
+
+Image pinned by version and digest, settings mounted read-only, `cap_drop: ALL`,
+`no-new-privileges`. Checked on a fresh copy of the shipped files (a new container, the
+repository's `settings.yml`, files owned by the user as after `git clone`) and on the
+existing `deploy/searxng`.
+
+| Check | Observed | Result |
+|---|---|---|
+| JSON after the first start and after a restart | HTTP 200 with results, both times, in both folders | adopted |
+| The container process | root without capabilities (`CapEff` 0), `NoNewPrivs` 1 | as designed |
+| The settings files on the host | Unchanged. With files not owned by uid 977, the log shows `chown: ... Read-only file system` | harmless |
+| An empty settings folder | The container cannot create `settings.yml` and restarts in a loop | not supported, documented |
+| The same with `user: "977:977"` | Also works; the log warns that the folder is not owned by `searxng` | not adopted |
+
+### Findings
+
+- **Engines that need a contact address.** This image does not load `wikipedia`,
+  `wikidata` and `openstreetmap` without `general.contact_url`. Web search does not need
+  them; `docs/DEPLOY_SEARXNG.md` says how to turn them on.
+- **Bursts.** After about 10 requests in a few minutes `brave` answered "too many requests"
+  and `duckduckgo` asked for a CAPTCHA, as in October; `google cse` kept answering.

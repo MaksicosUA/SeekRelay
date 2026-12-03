@@ -23,8 +23,16 @@ docker compose logs -f searxng      # Ctrl+C once it reports it is listening
 The compose file:
 
 * publishes the container's port 8080 on **127.0.0.1:8888 only**;
-* mounts `./searxng` as `/etc/searxng` (SearXNG may write generated files there);
+* mounts `./searxng` as `/etc/searxng` **read-only**, so `searxng/settings.yml` from this
+  repository must be there and readable by everyone. An empty folder is not supported: the
+  container cannot write its default settings there and restarts in a loop;
+* runs the container without Linux capabilities (`cap_drop: ALL`) and with
+  `no-new-privileges`;
+* pins the image by version and digest (see [Maintenance](#7-maintenance) to update it);
 * takes the secret from `SEARXNG_SECRET`.
+
+If the files are not owned by the container's user (uid 977), the log shows
+`chown: /etc/searxng: Read-only file system` at every start. That is expected and harmless.
 
 `searxng/settings.yml` enables the JSON format (otherwise the API returns 403), turns
 off the bot limiter (it would block scripts; safe because the port is private) and
@@ -94,8 +102,16 @@ If other machines need direct access, do not open port 8888. Put a reverse proxy
 
 ## 7. Maintenance
 
+The image is pinned, so `docker compose pull` changes nothing. To update, look up the
+newest version and its digest, put both into `docker-compose.yml`, and check the API again:
+
 ```bash
-docker compose pull && docker compose up -d     # update
+docker pull docker.io/searxng/searxng:latest
+docker image inspect docker.io/searxng/searxng:latest \
+    --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .RepoDigests 0}}'
+# image: docker.io/searxng/searxng:<version>@sha256:<digest>
+docker compose up -d
+curl -s "http://127.0.0.1:8888/search?q=test&format=json" | head -c 300
 docker compose logs --tail=100 searxng           # inspect upstream errors
 ```
 
@@ -110,3 +126,5 @@ Upstream engines change often; updating every few weeks keeps them working.
 | `ProviderUnavailableError ... ConnectError` | Container down or tunnel closed: `docker compose ps`, re-open the tunnel |
 | `unexpected redirect` | Wrong `SEARXNG_BASE_URL` (path or scheme), or a proxy redirecting to login |
 | Container restarts on start-up | Missing `SEARXNG_SECRET`; check `docker compose logs` |
+| Container restarts, log says `settings.yml" is not a valid file` | `searxng/settings.yml` is missing or unreadable. The folder is read-only, so the container cannot create one: restore the file from the repository, readable by everyone |
+| Log says `wikipedia engine requires general.contact_url` | Wikipedia, Wikidata and OpenStreetMap stay off until `general.contact_url` is set in `settings.yml` (for example a `mailto:` address). Web search does not need them |

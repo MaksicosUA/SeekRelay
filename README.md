@@ -198,8 +198,14 @@ seekrelay --providers searxng,tavily search "rag evaluation" --format llm
 seekrelay extract https://docs.searxng.org/dev/search_api.html
 ```
 
+`seekrelay providers` lists the providers in order and then a `skipped:` line for each one
+left out, with the variable it needs. `--raw` asks for full page text (Tavily); with
+`--format llm` each result shows up to 1500 characters of it.
+
 Exit codes: `0` ok, `1` provider failure, `2` usage/configuration error,
-`3` blocked by the PII guard.
+`3` blocked by the PII guard, `4` the output could not be written (a closed pipe, a full disk,
+a closed standard output). A reader that goes away, as `| head` does, ends the command with
+`4` and no message.
 
 ## Configuration
 

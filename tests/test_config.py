@@ -338,15 +338,46 @@ def test_long_stream_stops_at_the_size_limit(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     [
-        pytest.param("SEEKRELAY_MAX_ATTEMPTS", "9" * 400, "must be a number", id="int-overflow"),
+        pytest.param("SEEKRELAY_MAX_ATTEMPTS", "9" * 400, "is too large", id="int-overflow"),
         pytest.param("SEEKRELAY_COOLDOWN", "9" * 400, "must be a finite number", id="float-inf"),
         pytest.param("SEEKRELAY_COOLDOWN", "1e999", "must be a finite number", id="exponent"),
         pytest.param("SEEKRELAY_COOLDOWN", "soon", "must be a number", id="not-a-number"),
+        pytest.param("SEEKRELAY_MAX_ATTEMPTS", "2.5", "must be a whole number", id="not-whole"),
+        pytest.param("SEEKRELAY_COOLDOWN", "-1", "must not be negative", id="negative"),
+        # Fifth review of 0.4.1: an OverflowError with a traceback (also in 0.4.0), and a
+        # plain ValueError that named the provider instead of the variable.
+        pytest.param("SEEKRELAY_CACHE_MAX_MB", "1e308", "is too large", id="cache-bytes"),
+        pytest.param(
+            "SEEKRELAY_QUOTA_TAVILY", "1e13", r"must be at most 1e\+12 credits", id="quota"
+        ),
     ],
 )
 def test_bad_numbers(name: str, value: str, message: str) -> None:
-    with pytest.raises(ConfigurationError, match=f"{name} {message}"):
+    with pytest.raises(ConfigurationError, match=f"^{name} {message}$"):
         build_relay_from_env({"TAVILY_API_KEY": "t", name: value})
+
+
+_SECRET = "tvly-x-in-the-wrong-variable"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "SEEKRELAY_COOLDOWN",
+        "SEEKRELAY_MAX_ATTEMPTS",
+        "SEEKRELAY_PII_GUARD",
+        "TAVILY_INCLUDE_ANSWER",
+    ],
+)
+def test_a_bad_setting_is_not_repeated(name: str) -> None:
+    # Review of 0.4.1: the error quoted the value, and for numbers kept Python's own error,
+    # which quotes it too, as __cause__. A key in the wrong variable then reached the logs.
+    with pytest.raises(ConfigurationError) as info:
+        build_relay_from_env({"TAVILY_API_KEY": "t", name: _SECRET})
+    assert str(info.value).startswith(name)
+    assert _SECRET not in str(info.value)
+    assert info.value.__cause__ is None
+    assert info.value.__context__ is None
 
 
 _BRAVE_NAMES = [
@@ -559,3 +590,133 @@ def test_providers_built_before_a_bad_setting_are_closed() -> None:
     finally:
         TavilyProvider.aclose = original  # type: ignore[method-assign]
     assert closed == ["tavily"]
+
+
+# --------------------------------------------------------------------------- env_file errors
+# Reading an env_file keeps Python's own exceptions (0.4.1 says so in errors.py): one class
+# for all of them would mix up "no such file" and "no access".
+
+
+def test_env_file_errors_keep_their_builtin_types(tmp_path: Path) -> None:
+    import os
+
+    from seekrelay import SeekRelayError
+    from seekrelay.config import read_env_file
+
+    bad_utf8 = tmp_path / "latin1.env"
+    bad_utf8.write_bytes(b"TAVILY_API_KEY=caf\xe9\n")
+    cases: list[tuple[Path, type[BaseException]]] = [
+        (tmp_path / "missing.env", FileNotFoundError),
+        (tmp_path, IsADirectoryError),
+        (bad_utf8, UnicodeDecodeError),
+    ]
+    if os.name == "posix" and os.geteuid() != 0:
+        locked = tmp_path / "locked.env"
+        locked.write_text("TAVILY_API_KEY=x\n", encoding="utf-8")
+        locked.chmod(0o000)
+        cases.append((locked, PermissionError))
+    for path, expected in cases:
+        with pytest.raises(expected) as info:
+            read_env_file(path)
+        assert type(info.value) is expected
+        assert not isinstance(info.value, SeekRelayError)
+
+
+# --------------------------------------------------------------------------- skipped providers
+
+
+def _skip_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    return [(r.levelno, r.getMessage()) for r in caplog.records if "skipped" in r.getMessage()]
+
+
+def test_a_named_provider_without_credentials_is_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    env = {"SEEKRELAY_PROVIDERS": "tavily,searxng,exa", "TAVILY_API_KEY": "tvly-x"}
+    with caplog.at_level(logging.DEBUG, logger="seekrelay"):
+        providers = build_providers_from_env(env)
+    assert [p.name for p in providers] == ["tavily"]
+    assert _skip_logs(caplog) == [
+        (logging.WARNING, "provider searxng skipped: SEARXNG_BASE_URL is not set"),
+        (logging.WARNING, "provider exa skipped: EXA_API_KEY is not set"),
+    ]
+    assert all(getattr(r, "seekrelay_skipped", False) for r in caplog.records)
+
+
+def test_a_default_provider_without_credentials_is_info(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    with caplog.at_level(logging.DEBUG, logger="seekrelay"):
+        build_providers_from_env({"EXA_API_KEY": "exa-x"})
+    assert _skip_logs(caplog) == [
+        (logging.INFO, "provider tavily skipped: TAVILY_API_KEY is not set"),
+        (logging.INFO, "provider brave skipped: BRAVE_API_KEY or BRAVE_SEARCH_API_KEY is not set"),
+        (logging.INFO, "provider searxng skipped: SEARXNG_BASE_URL is not set"),
+    ]
+
+
+def test_order_counts_as_named(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    with caplog.at_level(logging.DEBUG, logger="seekrelay"):
+        build_providers_from_env({"EXA_API_KEY": "exa-x"}, order=["exa", "brave"])
+    assert _skip_logs(caplog) == [
+        (
+            logging.WARNING,
+            "provider brave skipped: BRAVE_API_KEY or BRAVE_SEARCH_API_KEY is not set",
+        )
+    ]
+
+
+def test_when_all_are_skipped_the_error_names_them(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="seekrelay"),
+        pytest.raises(NoProviderConfiguredError) as info,
+    ):
+        build_providers_from_env({"SEEKRELAY_PROVIDERS": "searxng,exa", "EXA_API_KEY": " "})
+    assert str(info.value) == (
+        "No search provider is configured: searxng (SEARXNG_BASE_URL is not set), "
+        "exa (EXA_API_KEY is not set)."
+    )
+    assert _skip_logs(caplog) == []  # the error says it once
+
+
+def test_skipped_providers_names_variables_not_values() -> None:
+    from seekrelay.config import _skipped_providers
+
+    env = {"SEEKRELAY_PROVIDERS": "tavily,searxng", "TAVILY_API_KEY": "tvly-secret"}
+    assert _skipped_providers(env) == [("searxng", "SEARXNG_BASE_URL is not set")]
+    assert _skipped_providers(env, order=["tavily"]) == []
+
+
+# --------------------------------------------------------------------------- proxy variables
+
+
+@pytest.mark.parametrize("variable", ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "https_proxy"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("http://proxy-user:proxy-secret@proxy.example:port", id="bad-port"),
+        pytest.param("http://[::1", id="bad-host"),
+        pytest.param("foo://proxy-user:proxy-secret@proxy.example:1", id="unknown-scheme"),
+    ],
+)
+def test_a_bad_proxy_variable_is_a_configuration_error(
+    variable: str, value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ConfigurationError) as info:
+        seekrelay.TavilyProvider("tvly-x")
+    assert isinstance(info.value, ValueError)  # httpx raised a ValueError for some of these
+    message = str(info.value)
+    assert "HTTP_PROXY, HTTPS_PROXY and ALL_PROXY" in message
+    for part in ("proxy-user", "proxy-secret", "proxy.example", "::1"):
+        assert part not in message
+    # Not even kept out of sight: httpx's own error, which quotes the URL, is not attached.
+    assert info.value.__cause__ is None and info.value.__context__ is None

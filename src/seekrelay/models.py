@@ -7,17 +7,20 @@ provider-specific payloads.
 
 from __future__ import annotations
 
+import contextlib
 import html
 import ipaddress
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from ._text import strip_invisible
-from .errors import ProviderError
+from .errors import InvalidQueryError, ProviderError, QueryTypeError
+
+_E = TypeVar("_E", bound=Enum)
 
 __all__ = [
     "MAX_EXTRACT_URLS",
@@ -149,7 +152,10 @@ def normalize_domain(value: str) -> str:
     """
     raw = value.strip().lower()
     if "://" in raw:
-        raw = urlsplit(raw).hostname or ""
+        try:
+            raw = urlsplit(raw).hostname or ""
+        except ValueError:  # its message quotes the value; the check below refuses ""
+            raw = ""
     raw = raw.split("/", 1)[0].split(":", 1)[0].rstrip(".")
     raw = _ascii_host(raw).removeprefix("www.")
     if not _DOMAIN_RE.match(raw):
@@ -370,6 +376,58 @@ _BACKUP_NOTICE = (
 # --------------------------------------------------------------------------- query
 
 
+def _domains(values: Iterable[str], name: str) -> tuple[str, ...]:
+    """Normalised, de-duplicated domains of one filter argument."""
+    if isinstance(values, (str, bytes)):
+        raise QueryTypeError(f"{name} must be a list of domains, not a string")
+    items: list[object] | None = None
+    with contextlib.suppress(TypeError):
+        items = list(values)
+    if items is None:  # raised here, so that the TypeError is not kept as __context__
+        raise QueryTypeError(f"{name} must be a list of domains")
+    texts: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise QueryTypeError(f"{name} must hold strings, got {type(item).__name__}")
+        texts.append(item)
+    domains: tuple[str, ...] | None = None
+    with contextlib.suppress(ValueError):
+        domains = tuple(dict.fromkeys(normalize_domain(text) for text in texts))
+    if domains is None:  # the message and __context__ name no value: it may be personal data
+        raise InvalidQueryError(f"Invalid domain in {name}")
+    return domains
+
+
+# The errors below never repeat the value: a wrong argument may be personal data, and the
+# message ends up in logs. For the same reason they are raised after the ``except`` block, so
+# that Python's own error, which does repeat the value, is not kept as ``__context__``.
+
+
+def _code(value: object, name: str) -> str | None:
+    """A language or country code, stripped and lower-case; ``None`` for ``None`` and ``""``.
+
+    The type is checked first: ``0``, ``False`` or ``[]`` is a wrong type, not "not given".
+    """
+    if not isinstance(value, str):
+        if value is None:
+            return None
+        raise QueryTypeError(f"{name} must be a string, got {type(value).__name__}")
+    return value.strip().lower() if value else None
+
+
+def _member(kind: type[_E], value: object, name: str) -> _E:
+    try:
+        return kind(value)
+    except TypeError:  # unhashable, such as a list
+        wrong_type = True
+    except ValueError:
+        wrong_type = False
+    if wrong_type:
+        raise QueryTypeError(f"{name} must be a string, got {type(value).__name__}")
+    choices = ", ".join(str(member.value) for member in kind)
+    raise InvalidQueryError(f"{name} must be one of {choices}")
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class SearchQuery:
     """A provider-independent search request.
@@ -417,37 +475,45 @@ class SearchQuery:
         country: str | None = None,
         include_raw_content: bool = False,
     ) -> None:
+        # InvalidQueryError is also a ValueError and QueryTypeError also a TypeError, the types
+        # these checks raised before 0.4.1, so that existing handlers keep working.
         clean_text = " ".join(str(text).split())
         if not clean_text:
-            raise ValueError("Query text must not be empty")
+            raise InvalidQueryError("Query text must not be empty")
         if len(clean_text) > MAX_QUERY_LENGTH:
-            raise ValueError(f"Query text must be at most {MAX_QUERY_LENGTH} characters")
+            raise InvalidQueryError(f"Query text must be at most {MAX_QUERY_LENGTH} characters")
         if isinstance(max_results, bool) or not isinstance(max_results, int):
-            raise TypeError("max_results must be an int")
+            raise QueryTypeError("max_results must be an int")
         if not 1 <= max_results <= MAX_RESULTS_LIMIT:
-            raise ValueError(f"max_results must be between 1 and {MAX_RESULTS_LIMIT}")
-        if isinstance(include_domains, str) or isinstance(exclude_domains, str):
-            raise TypeError("include_domains/exclude_domains must be lists of domains")
+            raise InvalidQueryError(f"max_results must be between 1 and {MAX_RESULTS_LIMIT}")
 
-        include = tuple(dict.fromkeys(normalize_domain(d) for d in include_domains))
-        exclude = tuple(dict.fromkeys(normalize_domain(d) for d in exclude_domains))
+        include = _domains(include_domains, "include_domains")
+        exclude = _domains(exclude_domains, "exclude_domains")
         overlap = sorted(set(include) & set(exclude))
         if overlap:
-            raise ValueError(f"Domains are both included and excluded: {', '.join(overlap)}")
+            raise InvalidQueryError(
+                f"Domains are both included and excluded ({len(overlap)} of them)"
+            )
 
-        clean_language = language.strip().lower() if language else None
+        clean_language = _code(language, "language")
         if clean_language is not None and not _LANGUAGE_RE.match(clean_language):
-            raise ValueError(f"Invalid language code: {language!r} (expected e.g. 'en')")
-        clean_country = country.strip().lower() if country else None
+            raise InvalidQueryError("Invalid language code (expected e.g. 'en' or 'pt-br')")
+        clean_country = _code(country, "country")
         if clean_country is not None and not _COUNTRY_RE.match(clean_country):
-            raise ValueError(f"Invalid country code: {country!r} (expected e.g. 'ua')")
+            raise InvalidQueryError("Invalid country code (expected two letters, e.g. 'ua')")
 
         set_ = object.__setattr__
         set_(self, "text", clean_text)
         set_(self, "max_results", max_results)
-        set_(self, "depth", SearchDepth(depth))
-        set_(self, "topic", Topic(topic))
-        set_(self, "time_range", TimeRange(time_range) if time_range else None)
+        set_(self, "depth", _member(SearchDepth, depth, "depth"))
+        set_(self, "topic", _member(Topic, topic, "topic"))
+        set_(
+            self,
+            "time_range",
+            None
+            if time_range is None or time_range == ""
+            else _member(TimeRange, time_range, "time_range"),
+        )
         set_(self, "include_domains", include)
         set_(self, "exclude_domains", exclude)
         set_(self, "language", clean_language)

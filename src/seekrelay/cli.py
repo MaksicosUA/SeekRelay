@@ -9,13 +9,15 @@ Examples::
     seekrelay providers
 
 Exit codes: 0 success, 1 provider failure, 2 usage/configuration error,
-3 request rejected by the PII guard.
+3 request rejected by the PII guard, 4 the output could not be written (a closed pipe, a
+full disk, a closed standard output).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import io
 import json
 import logging
@@ -23,12 +25,19 @@ import os
 import sys
 import textwrap
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from enum import Enum
 from typing import Any, TextIO
 
 from ._text import UNSAFE_CHARS_RE, one_line, strip_invisible
 from ._version import __version__
-from .config import build_relay_from_env, parse_csv
+from .config import (
+    _SKIPPED_LOG_ATTR,
+    _merge_env_file,
+    _skipped_providers,
+    build_relay_from_env,
+    parse_csv,
+)
 from .errors import (
     ConfigurationError,
     NoProviderConfiguredError,
@@ -39,7 +48,7 @@ from .errors import (
 from .models import ExtractResponse, SearchDepth, SearchResponse, TimeRange, Topic
 from .relay import SeekRelay
 
-EXIT_OK, EXIT_PROVIDER, EXIT_USAGE, EXIT_REJECTED = 0, 1, 2, 3
+EXIT_OK, EXIT_PROVIDER, EXIT_USAGE, EXIT_REJECTED, EXIT_OUTPUT = 0, 1, 2, 3, 4
 _LOCAL_ENV_FILE = ".env"
 _ENV_FILE_HINT = (
     f"note: ./{_LOCAL_ENV_FILE} is not read automatically; "
@@ -56,7 +65,48 @@ class _SafeArgumentParser(argparse.ArgumentParser):
         self.color = False  # Python 3.14 colours help with the sequences that the filter removes
 
     def _print_message(self, message: str | None, file: Any = None) -> None:
-        super()._print_message(strip_invisible(message or ""), file)
+        # Not super(): argparse ignores a failed write, so --help into a full disk ended with 0.
+        if message:
+            _write(strip_invisible(message), file if file is not None else sys.stderr)
+
+
+# The search options are parsed without choices= and type=int: argparse's errors for those
+# repeat the value given, and a mistyped option may hold personal data (SearchQuery's own
+# errors leave values out too).
+
+
+def _one_of(kind: type[Enum]) -> Callable[[str], str]:
+    names = [str(member.value) for member in kind]
+
+    def parse(value: str) -> str:
+        if value not in names:
+            raise argparse.ArgumentTypeError(f"invalid choice (choose from {', '.join(names)})")
+        return value
+
+    return parse
+
+
+def _choices_metavar(kind: type[Enum]) -> str:
+    """What argparse shows for choices=, so that --help stays the same."""
+    return "{" + ",".join(str(member.value) for member in kind) + "}"
+
+
+def _whole_number(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a whole number")
+
+
+def _unrecognized(extra: Sequence[str]) -> str:
+    """argparse's message without the words themselves: the rest of an unquoted query lands
+    here. Option names are shown, as a mistyped option is the usual cause."""
+    options = [item.split("=", 1)[0] for item in extra if item.startswith("-")]
+    words = len(extra) - len(options)
+    parts = [*options, f"{words} more word{'' if words == 1 else 's'}"] if words else options
+    hint = "; put a query of several words in quotes" if words else ""
+    return f"unrecognized arguments: {', '.join(parts)}{hint}"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -75,15 +125,24 @@ def _build_parser() -> argparse.ArgumentParser:
 
     search = sub.add_parser("search", help="search the web")
     search.add_argument("query", help="query text")
-    search.add_argument("-n", "--max-results", type=int, default=5)
-    search.add_argument("--depth", choices=[d.value for d in SearchDepth], default="basic")
-    search.add_argument("--topic", choices=[t.value for t in Topic], default="general")
-    search.add_argument("--time-range", choices=[t.value for t in TimeRange])
+    search.add_argument("-n", "--max-results", type=_whole_number, default=5)
+    for option, kind, default in (
+        ("--depth", SearchDepth, "basic"),
+        ("--topic", Topic, "general"),
+        ("--time-range", TimeRange, None),
+    ):
+        search.add_argument(
+            option, type=_one_of(kind), metavar=_choices_metavar(kind), default=default
+        )
     search.add_argument("--include-domain", action="append", default=[], metavar="DOMAIN")
     search.add_argument("--exclude-domain", action="append", default=[], metavar="DOMAIN")
     search.add_argument("--lang", help="ISO 639-1 language, e.g. en, uk, ru")
     search.add_argument("--country", help="ISO 3166-1 alpha-2 country, e.g. ua, kz")
-    search.add_argument("--raw", action="store_true", help="include full page text (Tavily)")
+    search.add_argument(
+        "--raw",
+        action="store_true",
+        help="include full page text (Tavily); --format llm shows up to 1500 characters a result",
+    )
     search.add_argument("--format", choices=["text", "json", "llm"], default="text")
 
     extract = sub.add_parser("extract", help="extract clean content from URLs")
@@ -95,14 +154,51 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _OutputError(Exception):
+    """Standard output could not be written: a closed pipe, a full disk."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+def _write(text: str, file: TextIO | None) -> None:
+    """Write ``text`` to ``file`` (stdout if None). A failed stdout ends the command with exit
+    code 4; a failed stderr is ignored, as there is nowhere left to report it."""
+    target = sys.stdout if file is None else file
+    try:
+        target.write(text)
+    except OSError as exc:
+        if target is sys.stdout:
+            raise _OutputError(exc) from exc
+
+
 def _emit(text: str, *, file: TextIO | None = None) -> None:
     """Print through here only: a terminal obeys control sequences in web and provider text."""
-    print(strip_invisible(text), file=file)
+    _write(strip_invisible(text) + "\n", file)
+
+
+_PLACEHOLDER = " [...]"
 
 
 def _shorten(text: str, width: int) -> str:
-    """Shorten the text that will be shown, so invisible padding cannot use up the width."""
-    return textwrap.shorten(strip_invisible(text), width)
+    """Shorten the text that will be shown, so invisible padding cannot use up the width.
+
+    Cut at a word boundary near the limit, as ``textwrap.shorten`` does; text without one
+    there (Chinese, Japanese, a long URL) is cut at a character instead of vanishing whole.
+    """
+    words = " ".join(strip_invisible(text).split())
+    if len(words) <= width:
+        return words
+    room = width - len(_PLACEHOLDER)
+    if room <= 0:
+        return _PLACEHOLDER.strip()[:width]
+    head = words[:room]
+    if words[room] != " ":  # the cut falls inside a word
+        space = head.rfind(" ")
+        if space >= room * 3 // 4:
+            head = head[:space]
+    return head.rstrip() + _PLACEHOLDER
 
 
 def _line(text: str) -> str:
@@ -133,12 +229,12 @@ class _SafeFormatter(logging.Formatter):
         return strip_invisible(super().format(record))
 
 
-def _print_search(response: SearchResponse, fmt: str) -> None:
+def _print_search(response: SearchResponse, fmt: str, *, raw: bool = False) -> None:
     if fmt == "json":
         _emit(_dump_json(response.to_dict()))
         return
     if fmt == "llm":
-        _emit(response.to_llm_context())
+        _emit(response.to_llm_context(use_raw_content=raw))
         return
     source = "cache" if response.from_cache else f"{response.latency_ms:.0f} ms"
     _emit(f"[{response.provider}] {len(response.results)} results · {source}")
@@ -174,7 +270,9 @@ def _print_extract(response: ExtractResponse, fmt: str) -> None:
         _emit(f"\nFAILED {_line(failure.url)}: {_line(failure.error)}")
 
 
-async def _run(args: argparse.Namespace, relay: SeekRelay) -> int:
+async def _run(
+    args: argparse.Namespace, relay: SeekRelay, skipped: Sequence[tuple[str, str]] = ()
+) -> int:
     async with relay:
         if args.command == "providers":
             for index, status in enumerate(relay.status().values(), start=1):
@@ -186,6 +284,8 @@ async def _run(args: argparse.Namespace, relay: SeekRelay) -> int:
                         f"starts over {resets} UTC)"
                     )
                 _emit(line)
+            for name, reason in skipped:
+                _emit(f"skipped: {name} ({reason})")
             return EXIT_OK
         if args.command == "search":
             options: dict[str, Any] = {
@@ -199,18 +299,98 @@ async def _run(args: argparse.Namespace, relay: SeekRelay) -> int:
                 "country": args.country,
                 "include_raw_content": args.raw,
             }
-            _print_search(await relay.search(args.query, **options), args.format)
+            response = await relay.search(args.query, **options)
+            _print_search(response, args.format, raw=args.raw)
             return EXIT_OK
         _print_extract(await relay.extract(args.urls, advanced=args.advanced), args.format)
         return EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line and return its exit code.
+
+    ``--help``, ``--version`` and usage errors end with ``SystemExit``, as argparse does.
+    Both streams are flushed here, not at interpreter exit: there a failed flush is only
+    printed ("Exception ignored") and the process ends with code 120.
+    """
+    stdout_closed = _prepare_streams()
+    request: SystemExit | None = None
+    try:
+        try:
+            code = _main(argv)
+        except SystemExit as exc:  # argparse: --help, --version or a usage error
+            request = exc
+            code = exc.code if isinstance(exc.code, int) else EXIT_USAGE if exc.code else EXIT_OK
+        sys.stdout.flush()
+    except _OutputError as exc:
+        code = _output_failed(exc.error)
+    except OSError as exc:  # from the flush
+        code = _output_failed(exc)
+    if stdout_closed and code == EXIT_OK:
+        _emit("error: the output was not written: standard output is closed", file=sys.stderr)
+        code = EXIT_OUTPUT
+    _settle_stderr()
+    if request is not None:
+        raise SystemExit(code)
+    return code
+
+
+def _prepare_streams() -> bool:
+    """Point a closed stderr or stdout at /dev/null. Returns True if stdout was closed.
+
+    Python sets ``sys.stderr`` to None when descriptor 2 is closed, and ``print(file=None)``
+    and argparse's usage then go to stdout, where they would spoil ``--format json``.
+    """
+    streams: Any = sys  # mypy takes sys.stdout and sys.stderr for never None
+    if streams.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if streams.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+        return True
+    return False
+
+
+def _to_devnull(stream: TextIO) -> None:
+    """Point the descriptor under ``stream`` at /dev/null, so that the flush at interpreter
+    exit has somewhere to go and does not fail again."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError):  # no descriptor, e.g. a StringIO in tests
+        pass
+
+
+def _settle_stderr() -> None:
+    """A failed stderr (a full disk, a reader that went away) is ignored, but what is left in
+    its buffer would fail again at interpreter exit and turn any exit code into 120."""
+    try:
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        _to_devnull(sys.stderr)
+        with contextlib.suppress(OSError, ValueError):
+            sys.stderr.flush()
+
+
+def _output_failed(error: OSError) -> int:
+    """Standard output failed: report it (unless the reader went away, as ``| head`` does)."""
+    _to_devnull(sys.stdout)
+    if not isinstance(error, BrokenPipeError):
+        reason = error.strerror or type(error).__name__
+        _emit(_line(f"error: the output was not written: {reason}"), file=sys.stderr)
+    return EXIT_OUTPUT
+
+
+def _main(argv: Sequence[str] | None) -> int:
     # A title outside the output encoding must not lose the results and report a usage error.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        parser.error(_unrecognized(extra))
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(_SafeFormatter("%(levelname)s %(name)s: %(message)s"))
     logging.basicConfig(
@@ -219,16 +399,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Their INFO lines hold request URLs: search queries, and a password in a SearXNG URL.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    if args.command == "providers":
+        handler.addFilter(lambda record: not getattr(record, _SKIPPED_LOG_ATTR, False))
+    if args.env_file is not None and not args.env_file.strip():
+        _emit("error: --env-file needs a file name", file=sys.stderr)
+        return EXIT_USAGE
     try:
         # Only a file named on the command line: ./.env may be a stranger's, for example in a
         # cloned repository, and it could redirect queries or switch the PII guard off. Read
-        # outside the event loop, so that Ctrl-C works while a pipe has no writer.
-        relay = build_relay_from_env(
-            os.environ,
-            env_file=args.env_file or None,
-            order=parse_csv(args.providers) or None,
-        )
-        return asyncio.run(_run(args, relay))
+        # once (it may be a pipe) and outside the event loop, so that Ctrl-C works while a
+        # pipe has no writer.
+        env: Mapping[str, str] = os.environ
+        if args.env_file is not None:
+            env = _merge_env_file(env, args.env_file)
+        order = parse_csv(args.providers) or None
+        relay = build_relay_from_env(env, order=order)
+        skipped = _skipped_providers(env, order=order) if args.command == "providers" else []
+        return asyncio.run(_run(args, relay, skipped))
     except QueryRejectedError as exc:
         _emit(_line(f"rejected: {exc}"), file=sys.stderr)
         return EXIT_REJECTED

@@ -203,10 +203,10 @@ async def test_pii_guard_blocks_before_any_provider(clock: FakeClock, sleep: Fak
     a = FakeProvider("a")
     relay = make_relay(a, clock=clock, sleep=sleep)
     with pytest.raises(QueryRejectedError):
-        await relay.search("vacancies for ivan.petrenko@gmail.com")
+        await relay.search("vacancies for ivan.petrenko@corp.example")
     assert a.calls == 0
     gw_off = make_relay(a, clock=clock, sleep=sleep, pii_guard=None)
-    await gw_off.search("vacancies for ivan.petrenko@gmail.com")
+    await gw_off.search("vacancies for ivan.petrenko@corp.example")
     assert a.calls == 1
 
 
@@ -215,7 +215,7 @@ async def test_custom_pii_guard(clock: FakeClock, sleep: FakeSleep) -> None:
         FakeProvider("a"), clock=clock, sleep=sleep, pii_guard=PIIGuard(detect_phones=True)
     )
     with pytest.raises(QueryRejectedError):
-        await relay.search("who owns +380 67 123 45 67")
+        await relay.search("who owns +1 202 555 0123")  # 555-01xx: reserved for fiction
 
 
 async def test_cache_hits_and_expires(clock: FakeClock, sleep: FakeSleep) -> None:

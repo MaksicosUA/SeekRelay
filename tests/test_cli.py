@@ -5,8 +5,9 @@ from __future__ import annotations
 import io
 import json
 import logging
-import os
+import random
 import sys
+import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from seekrelay import (
     SeekRelayError,
     TavilyProvider,
 )
+from seekrelay import cli as cli_module
 from seekrelay._text import UNSAFE_CHARS_RE
 from seekrelay.cli import (
     EXIT_OK,
@@ -46,6 +48,7 @@ from seekrelay.cli import (
     _print_search,
     _SafeArgumentParser,
     _SafeFormatter,
+    _shorten,
     main,
 )
 
@@ -101,13 +104,23 @@ def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
 
 
+def _listed(out: str) -> list[str]:
+    """The numbered lines of ``seekrelay providers``, without the ``skipped:`` lines."""
+    return [line for line in out.splitlines() if not line.startswith("skipped: ")]
+
+
 def test_providers_listing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("SEARXNG_BASE_URL", "http://127.0.0.1:8888")
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
     assert main(["providers"]) == EXIT_OK
-    assert capsys.readouterr().out.splitlines() == ["1. tavily", "2. searxng"]
+    assert capsys.readouterr().out.splitlines() == [
+        "1. tavily",
+        "2. searxng",
+        "skipped: brave (BRAVE_API_KEY or BRAVE_SEARCH_API_KEY is not set)",
+        "skipped: exa (EXA_API_KEY is not set)",
+    ]
     assert main(["--providers", "searxng,tavily", "providers"]) == EXIT_OK
     assert capsys.readouterr().out.splitlines() == ["1. searxng", "2. tavily"]
 
@@ -120,7 +133,7 @@ def test_providers_listing_shows_quotas(
     monkeypatch.setenv("SEEKRELAY_QUOTA_TAVILY", "1000")
     monkeypatch.setenv("SEEKRELAY_CACHE_PATH", str(tmp_path / "relay.sqlite"))
     assert main(["providers"]) == EXIT_OK
-    first, second = capsys.readouterr().out.splitlines()
+    first, second = _listed(capsys.readouterr().out)
     assert first.startswith("1. tavily (quota: 0 of 1000 used, starts over 20")
     assert first.endswith(" UTC)")
     assert second == "2. exa"
@@ -130,7 +143,7 @@ def test_env_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text("BRAVE_API_KEY=b\n", encoding="utf-8")
     assert main(["--env-file", str(env_file), "providers"]) == EXIT_OK
-    assert capsys.readouterr().out.strip() == "1. brave"
+    assert _listed(capsys.readouterr().out) == ["1. brave"]
 
 
 def test_dotenv_in_current_directory_is_ignored(
@@ -140,7 +153,9 @@ def test_dotenv_in_current_directory_is_ignored(
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
 
     assert main(["providers"]) == EXIT_OK
-    assert capsys.readouterr().out.splitlines() == ["1. tavily"]
+    out = capsys.readouterr().out
+    assert _listed(out) == ["1. tavily"]
+    assert "skipped: searxng (SEARXNG_BASE_URL is not set)" in out  # the file's URL unused
 
     assert main(["search", "jobs for jane@corp.example"]) == EXIT_REJECTED
     assert "email" in capsys.readouterr().err
@@ -235,31 +250,62 @@ def test_no_dotenv_hint_with_an_empty_env_file_option(
     (tmp_path / ".env").write_text("# nothing configured\n", encoding="utf-8")
     assert main(["--env-file", "", "search", "hello"]) == EXIT_USAGE
     err = capsys.readouterr().err
-    assert "No search provider" in err and _DOTENV_HINT not in err
+    assert "--env-file needs a file name" in err and _DOTENV_HINT not in err
 
 
-def test_empty_env_file_option_reads_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("option", ["", "  "])
+def test_empty_env_file_option_is_a_usage_error(
+    option: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # 0.4.0 went on silently with the environment alone; ./.env is still never read.
     (tmp_path / ".env").write_text(_HOSTILE_DOTENV, encoding="utf-8")
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
-    assert main(["--env-file", "", "providers"]) == EXIT_OK
-    assert capsys.readouterr().out.splitlines() == ["1. tavily"]
+    assert main(["--env-file", option, "providers"]) == EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: --env-file needs a file name\n"
 
 
-@pytest.mark.parametrize(("option", "env_file"), [("my.env", "my.env"), ("", None)])
-def test_env_file_is_left_to_the_merge_in_config(
-    option: str, env_file: str | None, monkeypatch: pytest.MonkeyPatch
+def test_env_file_is_read_once_through_the_merge_in_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls: list[tuple[object, dict[str, object]]] = []
+    (tmp_path / "my.env").write_text("BRAVE_API_KEY=from-file\nEXA_API_KEY=file\n", "utf-8")
+    monkeypatch.setenv("EXA_API_KEY", "real")
+    calls: list[tuple[dict[str, str], dict[str, object]]] = []
 
-    def record(env: object, **overrides: object) -> object:
-        calls.append((env, overrides))
+    def record(env: dict[str, str], **overrides: object) -> object:
+        calls.append((dict(env), overrides))
         raise ConfigurationError("stop")
 
     monkeypatch.setattr("seekrelay.cli.build_relay_from_env", record)
-    assert main(["--env-file", option, "--providers", "brave", "providers"]) == EXIT_USAGE
-    assert calls == [(os.environ, {"env_file": env_file, "order": ["brave"]})]
+    assert main(["--env-file", "my.env", "--providers", "brave", "providers"]) == EXIT_USAGE
+    [(env, overrides)] = calls
+    assert overrides == {"order": ["brave"]}
+    assert env["BRAVE_API_KEY"] == "from-file" and env["EXA_API_KEY"] == "real"
+
+
+def test_env_file_from_a_pipe_is_read_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # --env-file <(sops -d file): a second read of a pipe finds nothing.
+    reads: list[str] = []
+    real = cli_module._merge_env_file
+
+    def counting(env: object, path: object) -> object:
+        reads.append(str(path))
+        return real(env, path)  # type: ignore[arg-type]
+
+    (tmp_path / "my.env").write_text("TAVILY_API_KEY=tvly-x\n", "utf-8")
+    monkeypatch.setattr("seekrelay.cli._merge_env_file", counting)
+    assert main(["--env-file", "my.env", "--providers", "tavily,searxng", "providers"]) == EXIT_OK
+    assert reads == ["my.env"]
+    assert capsys.readouterr().out.splitlines() == [
+        "1. tavily",
+        "skipped: searxng (SEARXNG_BASE_URL is not set)",
+    ]
 
 
 def test_real_brave_key_beats_the_file_through_the_cli(
@@ -279,7 +325,7 @@ def test_comment_line_cannot_carry_settings_through_the_cli(
     )
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
     assert main(["--env-file", "my.env", "providers"]) == EXIT_OK
-    assert capsys.readouterr().out.splitlines() == ["1. tavily"]
+    assert _listed(capsys.readouterr().out) == ["1. tavily"]
     assert main(["--env-file", "my.env", "search", "jobs for jane@corp.example"]) == EXIT_REJECTED
 
 
@@ -297,7 +343,7 @@ def test_number_too_large_for_a_float_is_a_usage_error(
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
     monkeypatch.setenv("SEEKRELAY_MAX_ATTEMPTS", "9" * 400)
     assert main(["providers"]) == EXIT_USAGE
-    assert "SEEKRELAY_MAX_ATTEMPTS must be a number" in capsys.readouterr().err
+    assert capsys.readouterr().err == "error: SEEKRELAY_MAX_ATTEMPTS is too large\n"
 
 
 def test_pii_rejected_before_network(
@@ -733,7 +779,7 @@ def test_stdout_that_cannot_be_reconfigured_is_fine(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
     monkeypatch.setattr(sys, "stdout", stream)
     assert main(["providers"]) == EXIT_OK
-    assert stream.getvalue() == "1. tavily\n"
+    assert stream.getvalue().startswith("1. tavily\nskipped: brave (")
 
 
 def test_stdout_is_set_up_before_the_arguments_are_parsed(
@@ -750,11 +796,9 @@ def test_stdout_is_set_up_before_the_arguments_are_parsed(
 @pytest.mark.parametrize(
     "argv",
     [
-        pytest.param(["search", "q", _HOSTILE], id="unrecognized-argument"),
         pytest.param(["--v=" + _HOSTILE, "providers"], id="ambiguous-option"),
         pytest.param(["search", "--t=" + _HOSTILE, "q"], id="ambiguous-option-of-a-subcommand"),
-        pytest.param(["search", "--depth", _HOSTILE, "q"], id="invalid-choice"),
-        pytest.param(["search", "q", "-n", _HOSTILE], id="invalid-int"),
+        pytest.param(["search", "q", "--" + _HOSTILE.replace(" ", "")], id="unrecognized-option"),
     ],
 )
 def test_argparse_errors_are_clean(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
@@ -764,6 +808,85 @@ def test_argparse_errors_are_clean(argv: list[str], capsys: pytest.CaptureFixtur
     captured = capsys.readouterr()
     assert captured.err.count("error:") == 1 and "head" in captured.err
     _assert_clean(captured.err)
+
+
+_SEARCH_VALUE = "person@reserved.example"
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        pytest.param(
+            ["search", "vacancy", "for", _SEARCH_VALUE],
+            "unrecognized arguments: 2 more words; put a query of several words in quotes",
+            id="unquoted-query",
+        ),
+        pytest.param(
+            ["search", "q", "--fromat=json", _SEARCH_VALUE],
+            "unrecognized arguments: --fromat, 1 more word; put a query of several words in quotes",
+            id="mistyped-option-and-a-word",
+        ),
+        pytest.param(
+            ["search", "--depth", _SEARCH_VALUE, "q"],
+            "argument --depth: invalid choice (choose from basic, advanced)",
+            id="depth",
+        ),
+        pytest.param(
+            ["search", "--topic", _SEARCH_VALUE, "q"],
+            "argument --topic: invalid choice (choose from general, news)",
+            id="topic",
+        ),
+        pytest.param(
+            ["search", "--time-range", _SEARCH_VALUE, "q"],
+            "argument --time-range: invalid choice (choose from day, week, month, year)",
+            id="time-range",
+        ),
+        pytest.param(
+            ["search", "q", "-n", _SEARCH_VALUE],
+            "argument -n/--max-results: expected a whole number",
+            id="max-results",
+        ),
+        pytest.param(
+            ["search", "--depth", _HOSTILE, "q"],
+            "argument --depth: invalid choice (choose from basic, advanced)",
+            id="hostile-choice",
+        ),
+        pytest.param(
+            ["search", "q", _HOSTILE],
+            "unrecognized arguments: 1 more word; put a query of several words in quotes",
+            id="hostile-word",
+        ),
+    ],
+)
+def test_argparse_errors_do_not_repeat_search_values(
+    argv: list[str], expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A mistyped option or an unquoted query may hold personal data: the error leaves it out.
+    with pytest.raises(SystemExit) as info:
+        main(argv)
+    assert info.value.code == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert err.splitlines()[-1].endswith("error: " + expected)
+    assert "reserved" not in err and "head" not in err and "tail" not in err
+
+
+@pytest.mark.parametrize("option", ["--lang", "--country"])
+def test_query_errors_do_not_repeat_the_value(
+    option: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://127.0.0.1:9")
+    assert main(["search", "q", option, _SEARCH_VALUE]) == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert err.startswith(f"error: Invalid {option[2:].replace('lang', 'language')} code")
+    assert "reserved" not in err
+
+
+def test_search_help_still_lists_the_choices(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["search", "--help"])
+    out = capsys.readouterr().out
+    for shown in ("--depth {basic,advanced}", "--topic {general,news}", "{day,week,month,year}"):
+        assert shown in out
 
 
 def test_every_parser_is_safe_and_has_no_colours() -> None:
@@ -905,6 +1028,74 @@ def test_length_limits_count_only_visible_text(capsys: pytest.CaptureFixture[str
     _print_extract(ExtractResponse("tavily", [page]), "text")
     out = capsys.readouterr().out
     assert "(9 chars)" in out and "seen page" in out
+
+
+# ------------------------------------------------------------------ shortening long text
+
+_CJK = "\u5b57"  # one ideograph; such text has no spaces to cut at
+
+
+@pytest.mark.parametrize(
+    "text",
+    [_CJK * 301, _CJK * 300 + " abc", "https://example.org/" + "a" * 400, "intro " + _CJK * 400],
+    ids=["cjk-301", "cjk-300-then-a-word", "long-url", "word-then-cjk"],
+)
+def test_text_without_a_space_near_the_limit_is_cut_at_a_character(text: str) -> None:
+    shortened = _shorten(text, 300)
+    assert len(shortened) == 300
+    assert shortened == text[:294] + " [...]"  # the start of the text, not "[...]" alone
+
+
+def test_text_within_the_limit_is_kept() -> None:
+    assert _shorten(_CJK * 300, 300) == _CJK * 300
+    assert _shorten("  two\n words ", 300) == "two words"
+
+
+def _latin_text(rng: random.Random) -> str:
+    words = []
+    while sum(len(word) + 1 for word in words) < rng.randrange(250, 700):
+        words.append("".join(rng.choice("abcdefghij") for _ in range(rng.randrange(1, 13))))
+    return rng.choice([" ", "  ", "\n"]).join(words)
+
+
+@pytest.mark.parametrize("width", [300, 500])
+def test_latin_text_is_cut_at_a_word_as_before(width: int) -> None:
+    rng = random.Random(width)
+    for _ in range(500):
+        text = _latin_text(rng)
+        assert _shorten(text, width) == textwrap.shorten(text, width, placeholder=" [...]")
+
+
+# ------------------------------------------------------------------ --raw with --format llm
+
+
+def _raw_page() -> str:
+    return "".join(f"line {number:04d}\n" for number in range(300))  # 3000 characters
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_raw_llm_output_shows_the_page_text_up_to_1500_characters(
+    raw: bool, fake_relay: _FakeRelayFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result = {"url": "https://x.example/", "content": "short snippet", "raw_content": _raw_page()}
+    fake_relay.providers[:] = [_tavily_replying(results=[result])]
+    argv = ["search", "q", "--format", "llm", *(["--raw"] if raw else [])]
+    assert main(argv) == EXIT_OK
+
+    out = capsys.readouterr().out
+    body = out.split("<result ", 1)[1].split("\n", 1)[1].split("</result>", 1)[0]
+    if raw:
+        assert "short snippet" not in body
+        assert "line 0000" in body and "line 0149" in body  # characters 1490-1499
+        assert "line 0150" not in body  # starts at character 1500
+    else:
+        assert body == "short snippet\n"
+
+
+def test_raw_option_help_names_the_limit(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["search", "--help"])
+    assert "up to 1500 characters a result" in " ".join(capsys.readouterr().out.split())
 
 
 def test_page_of_exactly_the_limit_is_not_cut(capsys: pytest.CaptureFixture[str]) -> None:

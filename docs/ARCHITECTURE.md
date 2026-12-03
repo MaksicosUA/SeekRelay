@@ -130,7 +130,9 @@ Errors outside the provider hierarchy:
 | `ConfigurationError` | empty key, invalid base URL, unknown provider name, invalid setting |
 | `NoProviderConfiguredError` | a `ConfigurationError`: no provider has credentials |
 | `AllProvidersFailedError` | every provider failed or was skipped; carries `attempts` |
-| `ValueError` / `TypeError` | invalid `SearchQuery` arguments, an invalid or local `extract` URL, more than 100 URLs |
+| `InvalidQueryError` | a `SeekRelayError` and a `ValueError`: an invalid `SearchQuery` value (empty or too long text, `max_results` outside 1-20, a bad domain, language or country code). Also any `depth`, `topic` or `time_range` that is not one of its choices, whatever its type (`depth=0`, `topic=[]`), as before 0.4.1 |
+| `QueryTypeError` | a `SeekRelayError` and a `TypeError`: a `SearchQuery` argument of the wrong type (`max_results=1.5`, a string or `None` among domains, `language=5`, also `language=0` or `country=[]`). `text` goes through `str()` and `include_raw_content` through `bool()`, as before, so `text=0` searches for "0" |
+| `ValueError` | an invalid or local `extract` URL, more than 100 URLs |
 
 ### Why invalid requests do not fall back
 
@@ -155,9 +157,14 @@ a query with an e-mail address, so `PIIGuard` is the layer that stops it.
 * Auth and quota errors are never retried and put the provider into cooldown
   (`cooldown_seconds`, default 300 s), so a month of exhausted credits does not cost a
   failed round trip on every request.
-* `time_budget` (30 s by default) caps the whole call: the request running when it expires
-  is cancelled and recorded as `TimeBudgetExceededError`, providers not tried yet are
-  recorded as `TimeBudget`, and the call raises `AllProvidersFailedError`. With a hung first
+* `time_budget` (30 s by default) caps the providers' part of a call: the request running
+  when it expires is cancelled and recorded as `TimeBudgetExceededError`, providers not tried
+  yet are recorded as `TimeBudget`, and the call raises `AllProvidersFailedError`. The cache
+  lookup before it and the counting of credits and the cache-file write after an answer are
+  outside the budget and never cut short, so credits already spent are always counted.
+  Neither are `on_event` handlers, also those called during retries. With
+  `fallback_on_empty`, an empty answer received before the budget ran out is returned, with
+  the attempts, instead of the error. With a hung first
   provider the timeout ends its turn after 20 s and the next one still has 10 s. Tavily
   returns the batches of an `extract` that finished just before the deadline, because they
   are paid for; the rest are reported in `failed`.

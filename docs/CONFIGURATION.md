@@ -8,7 +8,7 @@ and `from_env(**overrides)` win over the environment.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SEEKRELAY_PROVIDERS` | `tavily,brave,exa,searxng` | Priority order, comma-separated. Providers without credentials are skipped |
+| `SEEKRELAY_PROVIDERS` | `tavily,brave,exa,searxng` | Priority order, comma-separated. Providers without credentials are skipped and logged ([Logging](#logging)) |
 | `TAVILY_API_KEY` | - | Enables Tavily |
 | `TAVILY_INCLUDE_ANSWER` | `false` | Ask Tavily for a short generated answer (`response.answer`) |
 | `BRAVE_API_KEY` | - | Enables Brave. `BRAVE_SEARCH_API_KEY` is accepted as an alias |
@@ -26,8 +26,8 @@ and `from_env(**overrides)` win over the environment.
 | `SEEKRELAY_MAX_REQUESTS_PER_MINUTE` | no limit | Calls per minute that may reach the providers (cache hits are free); `0` or empty means no limit |
 | `SEEKRELAY_PII_GUARD` | `true` | `false` disables the PII guard |
 | `SEEKRELAY_FALLBACK_ON_EMPTY` | `false` | `true` tries the next provider after an answer with no results; if all are empty, the first empty answer is returned |
-| `SEEKRELAY_CACHE_PATH` | - | A SQLite file for the cache and the quota counts, shared by processes and kept across restarts (created with permissions `0600`). Empty: both stay in memory |
-| `SEEKRELAY_QUOTA_TAVILY`, `_BRAVE`, `_EXA`, `_SEARXNG` | no quota | Credits per month for that provider, in its own units (Tavily credits, Brave and Exa requests). A quota for a provider without credentials is ignored |
+| `SEEKRELAY_CACHE_PATH` | - | A SQLite file for the cache and the quota counts, shared by processes and kept across restarts (created with permissions `0600`). Use an absolute path: a relative one counts from the current directory, so the same `.env` used from two directories makes two files with two separate quota counts. Empty: both stay in memory |
+| `SEEKRELAY_QUOTA_TAVILY`, `_BRAVE`, `_EXA`, `_SEARXNG` | no quota | Credits per month for that provider, in its own units (Tavily credits, Brave and Exa requests; an Exa request over 10 results costs more, see [PROVIDERS.md](PROVIDERS.md#exa)). At most 10^12. A quota for a provider without credentials is ignored |
 | `SEEKRELAY_QUOTA_RESET_DAY` | `1` | Day of the month (1-28, 00:00 UTC) the quotas start over; set it to the day your plan renews |
 | `SEEKRELAY_QUOTA_STOP` | `true` | `false` only warns when a quota is used up, instead of skipping the provider until the next period |
 
@@ -70,6 +70,12 @@ the shell does: lines end at LF or CRLF, only spaces and tabs are blanks, and a 
 inside a line is an error. A UTF-8 BOM is skipped, and a file over 1 MiB is refused. Pipes work
 (`--env-file <(sops -d secrets.env)`). Use python-dotenv if you need variable interpolation.
 
+A file that parses badly raises `ConfigurationError`. A file that cannot be read raises
+Python's own exception, not a `SeekRelayError`: `FileNotFoundError`, `PermissionError`,
+`IsADirectoryError`, or `UnicodeDecodeError` for a file that is not UTF-8. Catch `OSError`
+and `ValueError` as well if your code reports them; the CLI turns all of them into exit
+code `2`, as it does `--env-file ""`.
+
 ## Constructor options
 
 ### `SeekRelay`
@@ -85,12 +91,12 @@ inside a line is an error. A UTF-8 BOM is skipped, and a file over 1 MiB is refu
 | `fallback_on_invalid_request` | `False` | Fall back on 400/422 too (see ARCHITECTURE.md for why it is off) |
 | `fallback_on_empty` | `False` | Try the next provider when one returns zero results |
 | `cooldown_seconds` | `300.0` | Cooldown after auth/quota errors; `0` disables |
-| `time_budget` | `30.0` | Max seconds for one call across all providers; when it runs out the running request is cancelled, the rest are skipped and the call raises `AllProvidersFailedError`. `None` means no limit. `search(..., time_budget=5)` and `extract(..., time_budget=5)` set it for one call, `time_budget=None` lifts it for one call |
+| `time_budget` | `30.0` | Max seconds for one call across all providers; when it runs out the running request is cancelled, the rest are skipped and the call raises `AllProvidersFailedError`. `None` means no limit. `search(..., time_budget=5)` and `extract(..., time_budget=5)` set it for one call, `time_budget=None` lifts it for one call. It covers the providers' part of the call: the quota read before each one, the requests, retries and back-off. It does not cover the checks before it (the PII guard of `search`, the memory cache and the cache file) or what follows an answer: counting its credits and writing it to the cache file (each up to 2 s while another process holds the file) and the `on_event` handlers. That part is never cut short, so credits already spent are always counted. Handlers called during the retries (`retry`, `cooldown`) are not cut short either: a slow one makes the call longer. With `fallback_on_empty`, an empty answer that came before the budget ran out is returned, with the attempts, instead of the error |
 | `max_requests_per_minute` | `None` | Calls per minute that may reach the providers; over it a call raises `LimitExceededError` at once (with `retry_after`) and sends nothing. Cache hits are free. `None` means no limit |
 | `on_event` | `None` | A plain function that receives a `RelayEvent` at each step; see [MONITORING.md](MONITORING.md) |
-| `cache_path` | `None` | A SQLite file for the search cache and the quota counts. The file cache follows `cache_ttl` and `cache_max_bytes` (oldest entries go first, by the exact size of the stored JSON) and is checked after the memory cache; an entry is served only within the reading relay's own `cache_ttl`, whoever wrote it. Quota counts are kept even without `cache_ttl`. A file that cannot be used is reported once and the relay goes on without it |
+| `cache_path` | `None` | A SQLite file for the search cache and the quota counts. The file cache follows `cache_ttl` and `cache_max_bytes` (oldest entries go first, by the exact size of the stored JSON) and is checked after the memory cache; an entry is served only within the reading relay's own `cache_ttl`, whoever wrote it. Quota counts are kept even without `cache_ttl`. A file that cannot be used is reported once and the relay goes on without it. Processes that share the file must run on one machine: SQLite's WAL mode, which it uses, does not work over a network file system. With `quotas`, the constructor reads the counts from the file on the calling thread: usually in well under a millisecond, but up to 2 s while another process is creating the file, so build the relay once at start-up, not per request |
 | `quotas` | `None` | Credits per month by provider name, e.g. `{"tavily": 1000, "exa": 1400}`; see [MONITORING.md](MONITORING.md#credits-and-monthly-quotas) |
-| `quota_reset_day` | `1` | Day of the month (1-28, 00:00 UTC) the quotas start over |
+| `quota_reset_day` | `1` | Day of the month (1-28, 00:00 UTC) the quotas start over. Processes sharing `cache_path` need the same day; with different days each one starts the count over whenever another one writes (a `WARNING` says so once) |
 | `quota_stop` | `True` | Skip a provider whose quota is used up until the next period; `False` only counts and warns |
 
 ### `RetryPolicy`
@@ -144,11 +150,14 @@ logging.basicConfig(level=logging.INFO)  # fallbacks and retries
 logging.getLogger("seekrelay").setLevel(logging.DEBUG)  # cache hits, skipped params
 ```
 
-Levels: `WARNING` for provider failures (the provider, error class and status) and, once
-per relay, for an `on_event` handler that raised or took longer than 10 ms, `INFO` for
-retries and served-after-fallback, `DEBUG` for the provider's own error text, tracebacks of
-unexpected errors, cache hits and parameters a provider cannot express. The text is cleaned
-and kept on one line; the raw message stays in `response.attempts`. Keys and query PII are
+Levels: `WARNING` for provider failures (the provider, error class and status), for a
+provider you named in `SEEKRELAY_PROVIDERS` or `order` that is skipped for lack of
+credentials (with the variable it needs, never a value), and, once per relay, for an
+`on_event` handler that raised or took longer than 10 ms; `INFO` for retries,
+served-after-fallback and a provider of the default order that is skipped; `DEBUG` for the
+provider's own error text, tracebacks of unexpected errors and of cache file errors (which
+can show the file's path), cache hits and parameters a provider cannot express. `seekrelay providers` prints skipped providers as `skipped:` lines
+instead of logging them. The text is cleaned and kept on one line; the raw message stays in `response.attempts`. Keys and query PII are
 never logged. For data your code can act on, use events and counters
 ([MONITORING.md](MONITORING.md)) rather than parsing log lines.
 

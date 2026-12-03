@@ -46,6 +46,12 @@ methods tell it the price, in the provider's own units (credits, requests):
 
 A price list that raises is logged and counted as 0; it never fails a call.
 
+Prices may be fractions. The relay counts in whole millionths of a credit, so sums and the
+quota check are exact: ten calls at `0.1` use up a quota of `1` on the tenth call. A price
+with more than six decimals is rounded up to the next millionth (`8/7` counts as
+`1.142858`), so the count never falls short of what was spent. A price that is negative or
+not a number counts as 0.
+
 ## Extract-only providers
 
 The package itself gets no new extraction providers: `extract` is frozen (see

@@ -10,16 +10,25 @@
 
 services:
   searxng:
-    image: docker.io/searxng/searxng:latest
+    # Pinned (tag for people, digest for Docker): a new image can change engines and
+    # settings. To update, see "Maintenance" in docs/DEPLOY_SEARXNG.md.
+    image: docker.io/searxng/searxng:2026.11.18-b867c56a5@sha256:6012a064924a032969a2e7989d66971803f126a237a2fb6c62f10ae3d82093e1
     container_name: searxng
     restart: unless-stopped
     ports:
       - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
     volumes:
-      - ./searxng:/etc/searxng:rw
+      # Read-only: the container never changes the settings. settings.yml must be there
+      # and readable by everyone (an empty folder is not supported).
+      - ./searxng:/etc/searxng:ro
     environment:
       SEARXNG_BASE_URL: "http://127.0.0.1:${SEARXNG_PORT:-8888}/"
       SEARXNG_SECRET: "${SEARXNG_SECRET:?Set SEARXNG_SECRET in .env}"
+    # Runs without Linux capabilities and cannot gain new privileges.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:

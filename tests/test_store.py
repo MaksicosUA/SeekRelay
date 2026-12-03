@@ -231,6 +231,66 @@ def test_processes_share_one_count(tmp_path: Path) -> None:
     assert DiskStore(path).quota_get("a", "2026-11-01") == (200, False)
 
 
+def _open_together(path: str, barrier: object) -> None:
+    barrier.wait(60)  # type: ignore[attr-defined]
+    store = DiskStore(path)
+    assert store.quota_add("a", "2026-11-01", 1) is not None
+    store.close()
+
+
+def test_processes_opening_a_new_file_together_all_use_it(tmp_path: Path) -> None:
+    # Review of 0.4.1, also true of 0.4.0: switching a new file to WAL does not wait for the
+    # lock, so about half of 16 processes started together went on without the file.
+    path = str(tmp_path / "cache.sqlite")
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(8)
+    workers = [context.Process(target=_open_together, args=(path, barrier)) for _ in range(8)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(60)
+        assert worker.exitcode == 0
+    assert DiskStore(path).quota_get("a", "2026-11-01") == (8, False)
+
+
+def _new_file_with_a_writer(path: Path) -> sqlite3.Connection:
+    """Another process in the middle of a write to a file that is not in WAL mode yet."""
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    path.chmod(0o600)
+    holder.execute("CREATE TABLE other (x)")
+    holder.execute("BEGIN IMMEDIATE")
+    return holder
+
+
+def test_the_switch_to_wal_waits_for_another_writer(tmp_path: Path) -> None:
+    path = tmp_path / "cache.sqlite"
+    holder = _new_file_with_a_writer(path)
+    timer = threading.Timer(0.2, holder.execute, ("COMMIT",))
+    timer.start()
+    try:
+        store = DiskStore(path)
+        assert store.quota_add("a", "2026-11-01", 1) == (1, False)
+        assert store.available
+        store.close()
+    finally:
+        timer.join()
+        holder.close()
+
+
+def test_a_writer_that_keeps_the_lock_turns_the_store_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seekrelay.store._BUSY_TIMEOUT", 0.2)
+    path = tmp_path / "cache.sqlite"
+    holder = _new_file_with_a_writer(path)
+    try:
+        store = DiskStore(path)
+        assert store.quota_add("a", "2026-11-01", 1) is None
+        assert not store.available
+    finally:
+        holder.close()
+
+
 def test_round_trip_of_a_response() -> None:
     response = SearchResponse(
         SearchQuery("q", max_results=3, topic="news", include_domains=["python.org"]),
@@ -327,3 +387,29 @@ async def test_a_reader_with_a_shorter_ttl_is_not_served_older_entries(tmp_path:
     provider = FakeProvider("a")
     await make(path, provider, wall=wall, cache_ttl=3600).search("q")  # the writer's TTL holds
     assert provider.calls == 0
+
+
+def test_a_closed_store_does_not_open_the_file_again(tmp_path: Path) -> None:
+    # Third review of 0.4.1 (also in 0.4.0, after a cancelled call): a read or write still
+    # running in a thread when the relay closed opened the file again.
+    store = DiskStore(tmp_path / "cache.sqlite")
+    assert store.quota_add("a", "2026-11-01", 1) == (1, False)
+    store.close()
+    assert store.quota_get("a", "2026-11-01") is None
+    assert store.quota_add("a", "2026-11-01", 1) is None
+    assert store.cache_get("k", 0.0) is None
+    store.cache_set("k", "v", now=0.0, ttl=60, max_bytes=None)
+    assert store._conn is None
+
+
+async def test_clear_cache_after_aclose_still_empties_the_file(tmp_path: Path) -> None:
+    # Fourth review of 0.4.1: with the file closed for good, clear_cache() after aclose()
+    # left the cached queries and results on disk without a word.
+    path = tmp_path / "cache.sqlite"
+    relay = make(path)
+    await relay.search("q")
+    assert DiskStore(path).cache_size_bytes() > 0
+    await relay.aclose()
+    relay.clear_cache()
+    assert DiskStore(path).cache_size_bytes() == 0
+    assert relay._store is not None and relay._store._conn is None

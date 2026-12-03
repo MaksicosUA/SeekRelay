@@ -13,6 +13,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from ._credits import from_micro, to_micro
+
 __all__ = [
     "DOWN_AFTER_FAILURES",
     "EventHandler",
@@ -261,7 +263,7 @@ class _ProviderRecord:
         self.down_since = 0.0  # relay clock, for the length of an outage
         self.consecutive_failures = 0
         self.last_error: str | None = None
-        self.credits = 0.0
+        self.credits = 0  # whole millionths, so that a sum of 0.1s stays exact
 
 
 class Monitor:
@@ -286,7 +288,7 @@ class Monitor:
         self._records[name].retries += 1
 
     def spent(self, name: str, credits: float) -> None:
-        self._records[name].credits += credits
+        self._records[name].credits += to_micro(credits, up=True)
 
     def error_seen(self, name: str, error: str) -> None:
         record = self._records[name]
@@ -359,7 +361,7 @@ class Monitor:
                     latency_ms_total=r.latency_total,
                     latency_ms_max=r.latency_max,
                     errors=dict(r.errors),
-                    credits_used=r.credits,
+                    credits_used=from_micro(r.credits),
                 )
                 for name, r in self._records.items()
             },

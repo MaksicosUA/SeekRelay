@@ -10,7 +10,7 @@ Request flow (see docs/ARCHITECTURE.md):
 5. Try providers in order. Each provider gets ``RetryPolicy.max_attempts`` attempts for
    retryable errors (5xx, 429, connection errors; not timeouts). Quota/auth failures put the
    provider into cooldown and the relay falls back to the next provider; so does a monthly
-   quota set with ``quotas`` once it is used up. The whole call stays within ``time_budget``.
+   quota set with ``quotas`` once it is used up. This step stays within ``time_budget``.
 6. Count the credits the answer cost, de-duplicate results, store in cache, return the
    response together with the list of failed attempts (so callers can see that a fallback
    happened).
@@ -22,6 +22,7 @@ and, with ``on_event``, reports each step as a :class:`~seekrelay.events.RelayEv
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import functools
 import hashlib
@@ -214,7 +215,12 @@ class SeekRelay:
             providers, retries and back-off (default 30). When it runs out, the running
             request is cancelled and the remaining providers are skipped, so the call ends
             with :class:`AllProvidersFailedError`. ``None`` means no limit. A call can pass
-            its own value.
+            its own value. The budget covers the providers' part of the call (the quota read
+            before each one, the requests, retries and back-off), not the cache lookup before
+            it, nor counting the credits and writing the cache file after an answer: credits
+            already spent are always counted. ``on_event`` handlers, also those called
+            during retries, are not interrupted either. With ``fallback_on_empty``, an empty
+            answer received before the budget ran out is returned instead of the error.
         max_requests_per_minute: Calls per minute that may reach the providers (cache hits
             are free). Over it, a call raises :class:`LimitExceededError` at once and sends
             nothing. ``None`` (default) means no limit.
@@ -365,11 +371,22 @@ class SeekRelay:
         self._cooldown_until.clear()
 
     def clear_cache(self) -> None:
-        """Empty the cache, the cache file included (quota counts stay)."""
+        """Empty the cache, the cache file included (quota counts stay); also after
+        :meth:`aclose`."""
         if self._cache is not None:
             self._cache.clear()
-        if self._disk_cache is not None:
+        if self._disk_cache is None:
+            return
+        if not self._closed:
             self._disk_cache.cache_clear()
+            return
+        # The relay's own connection is closed for good, so that a thread still running
+        # cannot open it again; this explicit call empties the file over one of its own.
+        once = DiskStore(self._disk_cache.path)
+        try:
+            once.cache_clear()
+        finally:
+            once.close()
 
     def stats(self) -> RelayStats:
         """A snapshot of the counters since the relay was created (see docs/MONITORING.md)."""
@@ -403,7 +420,8 @@ class SeekRelay:
         behind by minutes in the live check, and taking it would undo credits really spent.
         Only providers with a quota are asked. A provider's own billing period may start on
         another day than ``quota_reset_day``; set that day to match. A provider that fails
-        to answer keeps the count (logged at WARNING).
+        to answer keeps the count (logged at WARNING). A number that arrives after a new
+        period began is returned but not counted: it may belong to the old period.
 
         Returns:
             What each provider that answered reported.
@@ -415,6 +433,7 @@ class SeekRelay:
         for provider in self._providers:
             if not self._quota.has(provider.name):
                 continue
+            period = self._quota.period()
             try:
                 usage = await provider.fetch_usage()
             except ProviderError as exc:
@@ -425,7 +444,13 @@ class SeekRelay:
             if usage is None:
                 continue
             reported[provider.name] = usage
-            used, warn = await self._quota.raise_to(provider.name, usage.used)
+            counted = await self._quota.raise_to(provider.name, usage.used, period=period)
+            if counted is None:
+                # A new period began while the provider answered: the number may be the old
+                # period's, and the new count must not start from it.
+                logger.info("usage of %s arrived as a new period began; not counted", provider.name)
+                continue
+            used, warn = counted
             self._quota_reached(provider, "search", used, warn)
         return reported
 
@@ -507,6 +532,7 @@ class SeekRelay:
         empty_response: SearchResponse | None = None
         deadline = self._deadline(budget)
         for provider in self._providers:
+            await self._refresh_quota(provider, deadline)
             if self._skip(provider, "search", deadline, budget, attempts):
                 continue
             response = await self._call_provider(
@@ -615,6 +641,7 @@ class SeekRelay:
         self._take_rate_limit("extract")
         attempts: list[ProviderAttempt] = []
         for provider in capable:
+            await self._refresh_quota(provider, deadline)
             if self._skip(provider, "extract", deadline, budget, attempts):
                 continue
             response = await self._call_provider(
@@ -689,6 +716,25 @@ class SeekRelay:
             provider, deadline, budget, attempts
         )
 
+    async def _refresh_quota(self, provider: SearchProvider, deadline: float | None) -> None:
+        """Read the count again before a call: another process sharing the cache file may have
+        used the quota up since this one last wrote to it.
+
+        The read counts against the call's time budget: a file held by another process must
+        not stretch the call. Out of time, the count stays as it was and ``_skip`` then skips
+        the provider for lack of time.
+        """
+        if self._quota is None or not self._quota_stop or not self._quota.has(provider.name):
+            return
+        if deadline is None:
+            await self._quota.refresh(provider.name)
+            return
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._quota.refresh(provider.name), remaining)
+
     def _lift_quota_pause(self, provider: SearchProvider) -> None:
         """End a quota pause once the quota has room again.
 
@@ -734,7 +780,7 @@ class SeekRelay:
             self._emit("quota_low", operation, provider=provider.name, credits=used, quota=limit)
         if (
             self._quota_stop
-            and used >= limit
+            and self._quota.exhausted(provider.name)  # whole millionths, not the float `used`
             # Not again while paused to the end of the period (1 s: two clocks are compared).
             and self.cooldown_remaining(provider.name) < self._quota.seconds_to_reset() - 1.0
         ):

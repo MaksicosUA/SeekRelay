@@ -142,6 +142,28 @@ def _find_message(data: Any, depth: int = 0) -> str | None:
     return None
 
 
+class _ProxyConfigurationError(ConfigurationError, ValueError):
+    """A proxy variable httpx cannot use. Also a ValueError, which httpx raised for some."""
+
+
+def _new_client(timeout: float, user_agent: str) -> httpx.AsyncClient:
+    try:
+        return httpx.AsyncClient(
+            timeout=timeout,
+            headers={"User-Agent": user_agent},
+            follow_redirects=False,
+        )
+    except (httpx.InvalidURL, ValueError) as exc:
+        error = type(exc).__name__
+    # httpx reads HTTP_PROXY, HTTPS_PROXY and ALL_PROXY (in either case) above. Its message is
+    # left out on purpose: it quotes the proxy URL with the user name and the host. Raised
+    # here and not in the except block, so that httpx's error is not kept as __context__.
+    raise _ProxyConfigurationError(
+        f"cannot create the HTTP client ({error}): check the proxy "
+        "variables HTTP_PROXY, HTTPS_PROXY and ALL_PROXY"
+    )
+
+
 class SearchProvider(ABC):
     """Base class for all providers.
 
@@ -173,11 +195,7 @@ class SearchProvider(ABC):
         self._timeout = timeout
         self._slots = asyncio.Semaphore(max_concurrency) if max_concurrency else None
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(
-            timeout=timeout,
-            headers={"User-Agent": user_agent},
-            follow_redirects=False,
-        )
+        self._client = client or _new_client(timeout, user_agent)
 
     # ------------------------------------------------------------------ public API
 

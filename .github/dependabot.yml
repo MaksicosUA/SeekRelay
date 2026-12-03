@@ -1,0 +1,23 @@
+# Weekly checks for new versions of the CI actions and the development tools.
+# httpx, the runtime dependency, is left out: widening its range is a release decision.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # Only when a new version is outside the range in pyproject.toml (ruff is pinned to a minor).
+    versioning-strategy: increase-if-necessary
+    allow:
+      - dependency-name: ruff
+      - dependency-name: mypy
+      - dependency-name: pytest
+      - dependency-name: pytest-asyncio

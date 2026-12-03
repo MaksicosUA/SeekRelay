@@ -11,11 +11,15 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 import stat
 import threading
+import time
 from collections.abc import Callable
 from typing import TypeVar
+
+from ._credits import MAX_MICRO, from_micro, to_micro
 
 __all__ = ["DiskStore"]
 
@@ -34,13 +38,21 @@ CREATE TABLE IF NOT EXISTS cache (
 CREATE INDEX IF NOT EXISTS cache_created ON cache (created);
 CREATE INDEX IF NOT EXISTS cache_expires ON cache (expires);
 CREATE TABLE IF NOT EXISTS quota (
-    provider TEXT PRIMARY KEY,
-    period   TEXT NOT NULL,
-    used     REAL NOT NULL,
-    warned   INTEGER NOT NULL DEFAULT 0
+    provider   TEXT PRIMARY KEY,
+    period     TEXT NOT NULL,
+    used       REAL NOT NULL,
+    warned     INTEGER NOT NULL DEFAULT 0,
+    used_micro INTEGER
 );
 """
+# 0.4.0 kept the count only in ``used`` (credits as a float). 0.4.1 keeps the exact count in
+# ``used_micro`` (whole millionths) and still writes ``used``, so that 0.4.0 and 0.4.1 can share
+# a file: a 0.4.0 write replaces the row and leaves ``used_micro`` empty, and a reader then
+# takes ``used``. Otherwise ``used_micro`` is the count: at billions of credits a float can
+# no longer hold every millionth, and ``used`` may read back higher than what was spent.
 _BUSY_TIMEOUT = 2.0  # seconds to wait for another process holding the write lock
+_WAL_RETRY = 0.01  # seconds between tries to switch a new file to WAL
+_PERIOD_KEY = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")  # a period's start date
 
 
 class DiskStore:
@@ -56,7 +68,9 @@ class DiskStore:
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._broken = False
+        self._closed = False
         self._error_logged = False
+        self._day_logged = False
 
     @property
     def path(self) -> str:
@@ -134,26 +148,31 @@ class DiskStore:
         )
 
     # ------------------------------------------------------------------ quota
+    # Counts are whole millionths of a credit (see seekrelay._credits).
 
-    def quota_get(self, provider: str, period: str) -> tuple[float, bool] | None:
-        """Credits and the warned flag of ``provider`` in ``period``; ``None`` if unreadable."""
+    def quota_get(self, provider: str, period: str) -> tuple[int, bool] | None:
+        """Millionths used and the warned flag of ``provider`` in ``period``; ``None`` if
+        unreadable."""
 
-        def read(conn: sqlite3.Connection) -> tuple[float, bool]:
+        def read(conn: sqlite3.Connection) -> tuple[int, bool]:
             row = conn.execute(
-                "SELECT period, used, warned FROM quota WHERE provider = ?", (provider,)
+                "SELECT period, used, warned, used_micro FROM quota WHERE provider = ?",
+                (provider,),
             ).fetchone()
             if row is None or row[0] != period:
-                return 0.0, False
-            return float(row[1]), bool(row[2])
+                return 0, False
+            return _stored_micro(row[1], row[3]), bool(row[2])
 
         return self._run(read, None)
 
-    def quota_add(self, provider: str, period: str, amount: float) -> tuple[float, bool] | None:
-        """Add ``amount`` atomically, starting the count over in a new period."""
+    def quota_add(self, provider: str, period: str, amount: int) -> tuple[int, bool] | None:
+        """Add ``amount`` millionths atomically, starting the count over in a new period.
+
+        ``None`` if the file cannot be written or already counts the next period."""
         return self._quota_write(provider, period, amount, add=True)
 
-    def quota_raise(self, provider: str, period: str, used: float) -> tuple[float, bool] | None:
-        """Raise the count to ``used`` (the provider's own number); never lower it."""
+    def quota_raise(self, provider: str, period: str, used: int) -> tuple[int, bool] | None:
+        """Raise the count to ``used`` millionths (the provider's own number); never lower it."""
         return self._quota_write(provider, period, used, add=False)
 
     def quota_mark_warned(self, provider: str, period: str) -> bool:
@@ -170,22 +189,30 @@ class DiskStore:
         return bool(self._run(write, True))
 
     def _quota_write(
-        self, provider: str, period: str, amount: float, *, add: bool
-    ) -> tuple[float, bool] | None:
-        def write(conn: sqlite3.Connection) -> tuple[float, bool]:
+        self, provider: str, period: str, amount: int, *, add: bool
+    ) -> tuple[int, bool] | None:
+        def write(conn: sqlite3.Connection) -> tuple[int, bool] | None:
             with _transaction(conn):
                 row = conn.execute(
-                    "SELECT period, used, warned FROM quota WHERE provider = ?", (provider,)
+                    "SELECT period, used, warned, used_micro FROM quota WHERE provider = ?",
+                    (provider,),
                 ).fetchone()
+                if row is not None and row[0] != period:
+                    if row[0] == _next_period(period):
+                        # A call of the period that just ended, written after the new one
+                        # began: it must not wipe the new count.
+                        return None
+                    self._other_day(provider, row[0], period)
                 if row is None or row[0] != period:
-                    used, warned = amount, False
+                    used, warned = min(amount, MAX_MICRO), False
                 else:
-                    used = float(row[1]) + amount if add else max(float(row[1]), amount)
+                    stored = _stored_micro(row[1], row[3])
+                    used = min(stored + amount, MAX_MICRO) if add else max(stored, amount)
                     warned = bool(row[2])
                 conn.execute(
-                    "INSERT OR REPLACE INTO quota (provider, period, used, warned) "
-                    "VALUES (?, ?, ?, ?)",
-                    (provider, period, used, int(warned)),
+                    "INSERT OR REPLACE INTO quota (provider, period, used, warned, used_micro) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (provider, period, from_micro(used), int(warned), used),
                 )
             return used, warned
 
@@ -194,7 +221,11 @@ class DiskStore:
     # ------------------------------------------------------------------ plumbing
 
     def close(self) -> None:
+        """Close the file for good. A read or write still running in a thread (a call that
+        was cancelled, a read the time budget gave up on) then finds it closed and does
+        nothing, instead of opening the file again after the relay closed."""
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
@@ -211,7 +242,7 @@ class DiskStore:
                 return default
 
     def _connection(self) -> sqlite3.Connection | None:
-        if self._conn is not None or self._broken:
+        if self._conn is not None or self._broken or self._closed:
             return self._conn
         try:
             self._conn = self._open()
@@ -235,13 +266,29 @@ class DiskStore:
             self._path, timeout=_BUSY_TIMEOUT, isolation_level=None, check_same_thread=False
         )
         try:
-            conn.execute("PRAGMA journal_mode=WAL")  # readers and one writer side by side
+            _switch_to_wal(conn)
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(_SCHEMA)
+            _add_used_micro(conn)
         except sqlite3.Error:
             conn.close()
             raise
         return conn
+
+    def _other_day(self, provider: str, stored: object, period: str) -> None:
+        """Warn once when the file counts a quota from another day of the month."""
+        theirs, ours = _period_key(stored), _period_key(period)
+        if self._day_logged or theirs is None or ours is None or theirs[2] == ours[2]:
+            return
+        self._day_logged = True
+        logger.warning(
+            "the cache file counts the quota of %s from day %d of the month and this process "
+            "from day %d; processes sharing the file need the same quota_reset_day, or each "
+            "one starts the count over",
+            provider,
+            theirs[2],
+            ours[2],
+        )
 
     def _log_once(self, what: str, exc: BaseException) -> None:
         # The class only: an sqlite message can quote the path, which may name the user.
@@ -249,6 +296,72 @@ class DiskStore:
             self._error_logged = True
             logger.warning("%s (%s; logged once)", what, type(exc).__name__)
         logger.debug("cache file error", exc_info=True)
+
+
+def _switch_to_wal(conn: sqlite3.Connection) -> None:
+    """Put the file in WAL mode: readers and one writer side by side.
+
+    SQLite does not wait for the lock this needs: while another connection writes to a file
+    that is not in WAL mode yet, ``database is locked`` comes at once, whatever the busy
+    timeout. Processes that open a new file together run into that, so the switch is tried
+    again for up to ``_BUSY_TIMEOUT``. A file already in WAL mode passes on the first try.
+    """
+    give_up = time.monotonic() + _BUSY_TIMEOUT
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError:
+            if time.monotonic() >= give_up:
+                raise
+            time.sleep(_WAL_RETRY)
+
+
+def _period_key(key: object) -> tuple[int, int, int] | None:
+    """Year, month and day of a period key such as ``2026-11-01``; ``None`` for anything else."""
+    found = _PERIOD_KEY.fullmatch(key) if isinstance(key, str) else None
+    if found is None:
+        return None
+    year, month, day = (int(part) for part in found.groups())
+    return (year, month, day) if 1 <= month <= 12 and 1 <= day <= 28 else None
+
+
+def _next_period(period: str) -> str | None:
+    """The key of the period after ``period``: ``2026-12-01`` after ``2026-11-01``.
+
+    A late write can only belong to the period right before the one in the file. Any other
+    key there (a date further on, text that is no date) is replaced as before, so that a
+    damaged row or a clock far ahead cannot stop the counting for good.
+    """
+    key = _period_key(period)
+    if key is None:
+        return None
+    year, month, day = key
+    year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def _stored_micro(used: object, used_micro: object) -> int:
+    """The count of a row: ``used_micro``; ``used`` only if a 0.4.0 process wrote it last."""
+    if isinstance(used_micro, int):
+        return min(max(used_micro, 0), MAX_MICRO)
+    try:
+        return to_micro(float(used))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _add_used_micro(conn: sqlite3.Connection) -> None:
+    """Give a file made by 0.4.0 the ``used_micro`` column. Two processes may race here."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(quota)")}
+    if "used_micro" in columns:
+        return
+    try:
+        conn.execute("ALTER TABLE quota ADD COLUMN used_micro INTEGER")
+    except sqlite3.OperationalError:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(quota)")}
+        if "used_micro" not in columns:  # not the race: a real error
+            raise
 
 
 class _transaction:

@@ -1,7 +1,13 @@
 """Exception hierarchy.
 
-Every error raised by the library derives from :class:`SeekRelayError`, so callers
-can catch a single base class.
+Errors of searches, extraction and configuration derive from :class:`SeekRelayError`, so
+callers can catch a single base class. A query that :class:`~seekrelay.models.SearchQuery`
+refuses raises :class:`InvalidQueryError` (also a ``ValueError``) or :class:`QueryTypeError`
+(also a ``TypeError``), so older ``except ValueError`` and ``except TypeError`` still work.
+Reading an ``env_file`` is the exception: a file that is missing, unreadable, a directory or
+not UTF-8 raises Python's own ``FileNotFoundError``, ``PermissionError``,
+``IsADirectoryError`` or ``UnicodeDecodeError``; a file that parses badly raises
+:class:`ConfigurationError`.
 
 Provider errors carry two class-level flags that drive the relay's behaviour:
 
@@ -26,6 +32,7 @@ __all__ = [
     "AllProvidersFailedError",
     "AuthenticationError",
     "ConfigurationError",
+    "InvalidQueryError",
     "InvalidRequestError",
     "LimitExceededError",
     "NoProviderConfiguredError",
@@ -33,6 +40,7 @@ __all__ = [
     "ProviderTimeoutError",
     "ProviderUnavailableError",
     "QueryRejectedError",
+    "QueryTypeError",
     "QuotaExceededError",
     "RateLimitError",
     "ResponseFormatError",
@@ -52,6 +60,20 @@ class ConfigurationError(SeekRelayError):
 
 class NoProviderConfiguredError(ConfigurationError):
     """No provider has credentials: the configuration is missing, not wrong."""
+
+
+class InvalidQueryError(SeekRelayError, ValueError):
+    """A query value that cannot be searched: empty text, ``max_results`` out of range, an
+    invalid domain, language or country code, a ``topic``, ``depth`` or ``time_range`` that is
+    not one of its choices (of any type: ``depth=0`` too). Also a ``ValueError``, as these
+    errors were before 0.4.1."""
+
+
+class QueryTypeError(SeekRelayError, TypeError):
+    """A query argument of the wrong type: ``max_results=1.5``, a string where a list of
+    domains is expected, ``None`` in a domain list, a language or country code that is not a
+    string (``language=0`` too). Also a ``TypeError``, as most of these errors were before
+    0.4.1."""
 
 
 class QueryRejectedError(SeekRelayError):

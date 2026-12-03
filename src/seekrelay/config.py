@@ -37,13 +37,16 @@ Variables (all optional except at least one provider's credentials):
                                 of skipping the provider. Default ``true``.
 =============================== ===================================================
 
-Providers listed in ``SEEKRELAY_PROVIDERS`` but missing credentials are skipped
-with an INFO log, so one ``.env`` works on machines with different keys.
+Providers missing credentials are skipped, so one ``.env`` works on machines with different
+keys: with a WARNING log when named in ``SEEKRELAY_PROVIDERS`` or ``order``, with an INFO log
+when they come from the default order. If none is left, the error names each skipped provider
+and the variable it needs.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import os
@@ -60,6 +63,7 @@ from .providers import (
     SearXNGProvider,
     TavilyProvider,
 )
+from .quota import MAX_QUOTA
 from .relay import RetryPolicy, SeekRelay
 
 __all__ = [
@@ -77,6 +81,15 @@ DEFAULT_PROVIDER_ORDER = ("tavily", "brave", "exa", "searxng")
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
 _BRAVE_KEY_NAMES = ("BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY")
+_CREDENTIALS: dict[str, tuple[str, ...]] = {
+    "tavily": ("TAVILY_API_KEY",),
+    "brave": _BRAVE_KEY_NAMES,
+    "exa": ("EXA_API_KEY",),
+    "searxng": ("SEARXNG_BASE_URL",),
+}
+_SKIPPED_LOG_ATTR = "seekrelay_skipped"
+"""Set on the log record of a skipped provider, so that ``seekrelay providers`` can leave it out
+(it prints the same as a ``skipped:`` line)."""
 _MAX_ENV_FILE_BYTES = 1_048_576
 _ENV_BLANKS = " \t"
 _ENV_EXPORT_RE = re.compile(r"^export[ \t]+")
@@ -100,7 +113,8 @@ def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
         return True
     if lowered in _FALSE:
         return False
-    raise ConfigurationError(f"{name} must be true/false, got {value!r}")
+    # The value is not repeated: a setting typed into the wrong variable may be a secret.
+    raise ConfigurationError(f"{name} must be true or false (also 1/0, yes/no, on/off)")
 
 
 def _number(
@@ -109,13 +123,21 @@ def _number(
     value = env.get(name)
     if value is None or not value.strip():
         return default
-    try:
+    # Neither the message nor __context__ repeats the value (Python's own error quotes it): a
+    # setting typed into the wrong variable may be a secret, and the message reaches logs.
+    kind = "a whole number" if cast is int else "a number"
+    number: Any = None
+    with contextlib.suppress(ValueError, OverflowError):
         number = cast(value.strip())
-        finite = math.isfinite(number)  # overflows on an int with hundreds of digits
-    except (ValueError, OverflowError) as exc:
-        raise ConfigurationError(f"{name} must be a number, got {value!r}") from exc
+    if number is None:
+        raise ConfigurationError(f"{name} must be {kind}")
+    finite: bool | None = None
+    with contextlib.suppress(OverflowError):  # an int with hundreds of digits
+        finite = math.isfinite(number)
+    if finite is None:
+        raise ConfigurationError(f"{name} is too large")
     if not finite:
-        raise ConfigurationError(f"{name} must be a finite number, got {value!r}")
+        raise ConfigurationError(f"{name} must be a finite number")
     if number < 0:
         raise ConfigurationError(f"{name} must not be negative")
     return number
@@ -180,10 +202,7 @@ def build_providers_from_env(
         ConfigurationError: unknown provider name or an invalid setting.
     """
     env = os.environ if env is None else env
-    if order:
-        names = [name.strip().lower() for name in order if name.strip()]
-    else:
-        names = parse_csv(env.get("SEEKRELAY_PROVIDERS")) or list(DEFAULT_PROVIDER_ORDER)
+    names, named = _provider_names(env, order)
     unknown = sorted(set(names) - set(DEFAULT_PROVIDER_ORDER))
     if unknown:
         raise ConfigurationError(
@@ -201,12 +220,51 @@ def build_providers_from_env(
     except BaseException:
         _discard(providers)  # the ones built before the failing setting
         raise
+    skipped = _skipped(env, names)
     if not providers:
-        raise NoProviderConfiguredError(
-            "No search provider is configured. Set at least one of "
-            "TAVILY_API_KEY, BRAVE_API_KEY, EXA_API_KEY or SEARXNG_BASE_URL."
-        )
+        if not skipped:
+            raise NoProviderConfiguredError(
+                "No search provider is configured. Set at least one of "
+                "TAVILY_API_KEY, BRAVE_API_KEY, EXA_API_KEY or SEARXNG_BASE_URL."
+            )
+        detail = ", ".join(f"{name} ({reason})" for name, reason in skipped)
+        raise NoProviderConfiguredError(f"No search provider is configured: {detail}.")
+    # A provider named on purpose and then left out is worth a warning; one from the default
+    # order is not (a machine without a Brave key is normal).
+    level = logging.WARNING if named else logging.INFO
+    for name, reason in skipped:
+        logger.log(level, "provider %s skipped: %s", name, reason, extra={_SKIPPED_LOG_ATTR: True})
     return providers
+
+
+def _provider_names(env: Mapping[str, str], order: list[str] | None) -> tuple[list[str], bool]:
+    """The providers to build, in order, and whether they were named rather than defaulted."""
+    if order:
+        return [name.strip().lower() for name in order if name.strip()], True
+    named = parse_csv(env.get("SEEKRELAY_PROVIDERS"))
+    return (named, True) if named else (list(DEFAULT_PROVIDER_ORDER), False)
+
+
+def _skipped(env: Mapping[str, str], names: list[str]) -> list[tuple[str, str]]:
+    """Providers among ``names`` without credentials, with the variable each one needs."""
+    return [
+        (name, " or ".join(_CREDENTIALS[name]) + " is not set")
+        for name in dict.fromkeys(names)
+        if name in _CREDENTIALS and _get(env, *_CREDENTIALS[name]) is None
+    ]
+
+
+def _skipped_providers(
+    env: Mapping[str, str] | None = None, *, order: list[str] | None = None
+) -> list[tuple[str, str]]:
+    """Providers that :func:`build_providers_from_env` would skip for missing credentials.
+
+    Returns ``(name, reason)`` pairs, e.g. ``("searxng", "SEARXNG_BASE_URL is not set")``. Only
+    variable names are given, never values.
+    """
+    env = os.environ if env is None else env
+    names, _ = _provider_names(env, order)
+    return _skipped(env, names)
 
 
 def _build_into(
@@ -250,7 +308,7 @@ def _build_into(
                     )
                 )
                 continue
-        logger.info("provider %s skipped: no credentials configured", name)
+        # Without credentials: reported by the caller (see _skipped).
 
 
 def _merge_env_file(env: Mapping[str, str], path: str | os.PathLike[str]) -> dict[str, str]:
@@ -281,17 +339,22 @@ def build_relay_from_env(
     order = overrides.pop("order", None)
     # Settings first: a bad value must fail before any provider opens an HTTP client.
     cache_mb = _number(env, "SEEKRELAY_CACHE_MAX_MB", 64.0)
+    cache_bytes = cache_mb * 1024 * 1024
+    if not math.isfinite(cache_bytes):  # finite in megabytes, infinite in bytes
+        raise ConfigurationError("SEEKRELAY_CACHE_MAX_MB is too large")
     reset_day = _number(env, "SEEKRELAY_QUOTA_RESET_DAY", 1, int)
     if not 1 <= reset_day <= 28:
         raise ConfigurationError("SEEKRELAY_QUOTA_RESET_DAY must be a day from 1 to 28")
-    quotas = {
-        name: float(_number(env, f"SEEKRELAY_QUOTA_{name.upper()}", 0.0))
-        for name in DEFAULT_PROVIDER_ORDER
-    }
+    quotas: dict[str, float] = {}
+    for name in DEFAULT_PROVIDER_ORDER:
+        variable = f"SEEKRELAY_QUOTA_{name.upper()}"
+        quotas[name] = float(_number(env, variable, 0.0))
+        if quotas[name] > MAX_QUOTA:  # QuotaBook would name the provider, not the variable
+            raise ConfigurationError(f"{variable} must be at most {MAX_QUOTA:.0e} credits")
     settings: dict[str, Any] = {
         "retry": RetryPolicy(max_attempts=_number(env, "SEEKRELAY_MAX_ATTEMPTS", 2, int) or 1),
         "cache_ttl": _number(env, "SEEKRELAY_CACHE_TTL", 600.0) or None,
-        "cache_max_bytes": max(int(cache_mb * 1024 * 1024), 1) if cache_mb else None,
+        "cache_max_bytes": max(int(cache_bytes), 1) if cache_mb else None,
         "cooldown_seconds": _number(env, "SEEKRELAY_COOLDOWN", 300.0),
         "time_budget": _number(env, "SEEKRELAY_TIME_BUDGET", 30.0) or None,
         "max_requests_per_minute": (

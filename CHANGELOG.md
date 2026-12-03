@@ -6,6 +6,106 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-03
+
+A release of fixes: no setting changes its meaning.
+
+### Fixed
+- Quotas with fractional prices are exact. Prices and quotas are counted in whole millionths
+  of a credit, so ten calls at `0.1` use up a quota of `1` on the tenth call; 0.4.0 let an
+  eleventh through, and after a restart it could read the count back as just under the
+  quota. A price with more than six decimals is rounded up, whatever `decimal` context the
+  application sets. The built-in prices are whole numbers and were not affected.
+- CLI: output that cannot be written (a closed pipe, a full disk, a closed standard output)
+  ends with the new exit code `4`. Before, it ended with "Exception ignored" and code 120,
+  as a usage error with code 2, or with code 0 for `--help` and `--version`. A reader that
+  goes away, as `| head` does, gets no message.
+- CLI: with standard error closed, error messages no longer end up in standard output.
+- A proxy variable that httpx cannot use (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, in
+  either case) raises `ConfigurationError`, also a `ValueError`, whose message names the
+  variables but not the proxy URL. The CLI exits with code 2. Before: a traceback with
+  code 1, or a message with the proxy's user name and host.
+- CLI: `--raw --format llm` shows the page text, up to 1500 characters a result, instead of
+  the snippet.
+- CLI: text without a space near the limit (Chinese, Japanese, a long URL) is cut at a
+  character and ends with `[...]`, instead of turning into `[...]` alone.
+- `SearchQuery(include_domains=[None])` and `SearchQuery(language=5)` raised
+  `AttributeError`; they raise `QueryTypeError` now. Code that caught `AttributeError` there
+  must catch `TypeError` or `SeekRelayError` instead.
+- A false value of the wrong type (`language=0`, `country=[]`, `language=False`) raises
+  `QueryTypeError` instead of being read as "not given"; `time_range=0` raises
+  `InvalidQueryError`. `None` and `""` still mean "not given".
+- The errors of `SearchQuery` no longer repeat the refused value (a bad language, country,
+  topic, depth, time range or domain, also one that `urlsplit` refuses; domains both included
+  and excluded are counted, not named),
+  and neither they nor the proxy error keep Python's own error, which repeats it, as
+  `__context__`. A wrong value may be personal data, and the message ends up in logs.
+- The errors for a bad setting (a number such as `SEEKRELAY_COOLDOWN`, a switch such as
+  `SEEKRELAY_PII_GUARD` or `TAVILY_INCLUDE_ANSWER`) no longer repeat its value, and the
+  number errors no longer keep Python's own error, which repeats it, as `__cause__`: a key
+  typed into the wrong variable ended up in logs. They name the variable and what it takes;
+  a whole number that is too large for a float now says so instead of "must be a number".
+  `SEEKRELAY_CACHE_MAX_MB` too large to count in bytes is a `ConfigurationError` (exit code
+  2) instead of an `OverflowError` with a traceback.
+- CLI: the errors for `--depth`, `--topic`, `--time-range` and `-n`, and for the words of a
+  query left without quotes, leave the words out; for the latter the error says to put the
+  query in quotes. `--help` lists the same choices.
+- CLI: when standard error cannot be written either (a full disk for both streams), the
+  exit code stays `4`, or the command's own code when only standard error fails, instead of
+  120 from Python's flush at exit.
+- A process that has been running while another one sharing the cache file used a quota up
+  now stops too: the relay reads the count from the file before each call to a provider
+  with a quota, within the call's `time_budget`. Before, it made one more call and learned of
+  it on its own next write.
+- A call whose credits were written just after a new quota period began no longer puts the
+  old period back in the file, which dropped what the new period had counted so far, and no
+  longer adds its credits to the new period's count.
+- `sync_quotas()` no longer takes a number that arrives after a new quota period began as
+  the new period's count: it may be the old period's. It is still returned.
+- `aclose()` closes the cache file for good. Before, a read or write still running in a
+  thread when it was called (a cancelled call, or the read of a quota that the time budget
+  gave up on) opened the file again. `clear_cache()` still empties the file after `aclose()`.
+- Processes that open a new cache file at the same moment all use it. Switching the file to
+  WAL mode does not wait for the lock in SQLite, so about half of 16 such processes went on
+  without the cache and with their quota counted in memory only; the switch is now tried
+  again for up to 2 seconds.
+
+### Added
+- `InvalidQueryError` (a `SeekRelayError` and a `ValueError`) and `QueryTypeError` (a
+  `SeekRelayError` and a `TypeError`) for the arguments `SearchQuery` refuses, so one
+  `except SeekRelayError` covers them. Existing `except ValueError` and `except TypeError`
+  still catch them.
+- `seekrelay providers` prints a `skipped: <name> (<VARIABLE> is not set)` line for each
+  provider left out for lack of credentials, never a value. When every provider named in
+  `SEEKRELAY_PROVIDERS` or `--providers` is skipped, the error lists them with the variables
+  they need.
+- A `WARNING` when processes sharing the cache file count a quota from different days
+  (`quota_reset_day`). That is not supported: each one starts the count over whenever the
+  other writes, as in 0.4.0.
+
+### Changed
+- A provider named in `SEEKRELAY_PROVIDERS` or `order` that is skipped for lack of
+  credentials is logged at `WARNING` with the variable it needs; one from the default order
+  stays at `INFO`.
+- `--env-file ""` is a usage error (exit code 2) instead of reading nothing.
+- A quota above 10^12 credits (`MAX_QUOTA`) is refused: `SeekRelay(quotas=...)` raises
+  `ValueError`, and `SEEKRELAY_QUOTA_*` a `ConfigurationError` that names the variable (CLI
+  exit code 2).
+- The SQLite file gets a `used_micro` column the first time 0.4.1 opens it. 0.4.0 can
+  still use the same file, and neither loses what the other counted. What 0.4.0 adds keeps
+  the precision of its float count, which at billions of credits no longer holds every
+  millionth.
+- `deploy/searxng`: the image is pinned by version and digest, the settings folder is
+  mounted read-only, and the container runs without Linux capabilities and with
+  `no-new-privileges`. An empty settings folder is not supported.
+- Docs: what `time_budget` covers (the providers' part of a call, not the cache lookup or the
+  counting of credits after an answer) and what it does not stop (`on_event` handlers; an
+  empty answer kept by `fallback_on_empty` is returned instead of the error).
+- Docs: Exa prices by search type and number of results, with the advice to lower
+  `SEEKRELAY_QUOTA_EXA` above 10 results (it counts requests); a relative
+  `SEEKRELAY_CACHE_PATH` counts from the current directory; the exceptions of reading an
+  `env_file`; calling a provider object directly skips the PII guard.
+
 ## [0.4.0] - 2026-11-15
 
 SeekRelay stays a search layer: this release adds a provider, counts credits and keeps the

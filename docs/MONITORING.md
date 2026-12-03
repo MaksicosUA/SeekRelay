@@ -75,7 +75,8 @@ call's budget ran out, possibly spent by an earlier provider). They are still co
 1. A plain function, not `async`. It runs inside the call, so it must return in
    microseconds: put slow work (an HTTP request to a chat) into a queue and send it from a
    background task, as `telegram_alerts.py` does. A handler slower than 10 ms is reported
-   once in the `seekrelay` log.
+   once in the `seekrelay` log. `time_budget` does not interrupt a handler, also one called
+   during the retries, so a slow handler makes the call longer.
 2. An error inside the handler never breaks the call. It is logged once at `WARNING` and
    counted in `stats().handler_errors`.
 3. Without a handler no event object is created at all; the counters still work.
@@ -137,21 +138,34 @@ relay = SeekRelay.from_env(
    | SearXNG | 0 |
    | your own provider | 1 per call unless it overrides `search_credits()` ([EXTENDING.md](EXTENDING.md#price-list)) |
 
-   Cache hits and failed calls cost nothing.
+   Cache hits and failed calls cost nothing. Prices and quotas are counted in whole
+   millionths of a credit, so fractional prices add up exactly.
 2. At 80% it sends `quota_low` (and logs a `WARNING`), once per provider and period.
 3. At 100% the provider is skipped until the period ends (`quota_stop=False` only warns).
    The next provider answers, as after any other cooldown.
 4. A period starts at 00:00 UTC on `quota_reset_day` (default 1) of each month; set it to
-   the day your plan renews.
+   the day your plan renews. Every process that shares the cache file needs the same day:
+   with different days each one starts the count over whenever another one writes (logged
+   once as a `WARNING`).
 
 The count is the relay's estimate. It does not see what the same key spends elsewhere, and
 without `cache_path` it starts from zero at every restart. With the file, every process that
-uses it adds to one count; a process sees the others' calls in `status()` after its own
-next call. `await relay.sync_quotas()` asks the providers that can tell (Tavily, through
+uses it adds to one count. Those processes run on one machine, and so share one clock:
+SQLite's WAL mode, which the file uses, does not work over a network file system. Before each call to a provider with a quota (and `quota_stop` on)
+the relay reads the count from the file again, so a process that has been running for a while
+also stops when the others have used the quota up, and `status()` shows their calls from then
+on. That read counts against the call's `time_budget`: when another process holds the file
+longer than the budget allows, the provider is skipped for lack of time. Calls already under
+way when the count reaches the quota still finish and are counted. A call counts in the
+period in which it ends, so one under way when a new period begins counts in the new one;
+only credits whose write to the file had already begun then belong to the old period, which
+no longer counts.
+`await relay.sync_quotas()` asks the providers that can tell (Tavily, through
 `GET /usage`) and raises the count to their number when it is higher: credits the same key
-spent elsewhere, or before the file existed. Call it at start-up or once an hour. A lower
-number is ignored, because Tavily's `/usage` lags behind: in the live check of 2026-11-15
-it still did not show a search after a minute
+spent elsewhere, or before the file existed. Call it at start-up or once an hour. A number
+that arrives after a new period began is not counted, since it may be the old period's.
+A lower number is ignored, because Tavily's `/usage` lags behind: in the live check of
+2026-11-15 it still did not show a search after a minute
 ([LIVE_CHECK.md](LIVE_CHECK.md#run-of-2026-11-15-quotas-and-the-cache-file-before-the-040-release)).
 
 ## Memory and cost

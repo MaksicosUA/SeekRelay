@@ -190,14 +190,24 @@ The snippet is made of highlights, the short passages that match the query. Full
 | 429 | `RateLimitError` (`Retry-After`) |
 | 5xx | `ProviderUnavailableError` |
 
-### Cost notes (November 2026)
+### Cost notes (December 2026)
 
+Prices from Exa's pricing page, checked on 2026-12-03:
+
+| `search_type` | Up to 10 results | 20 results |
+|---|---|---|
+| `auto` (default), `fast` | $0.007 | $0.017 |
+| `lite`, `instant` | $0.004 | $0.014 |
+
+* Each result above 10 costs $0.001. Highlights are included in the search price.
 * Free tier: $10 of credits on sign-up and $10 again on the 1st of every month.
-* Search (`auto`, `fast`): $7 per 1,000 requests for up to 10 results, highlights and text
-  of those 10 included since March 2026; each result above 10 costs $1 per 1,000. That makes
-  about 1,400 free searches a month.
-* Counted by the relay: 1 per request, so set the quota in requests
-  (`SEEKRELAY_QUOTA_EXA=1400`).
+* The relay counts **1 per request**, whatever the type and `max_results`, so
+  `SEEKRELAY_QUOTA_EXA` is a number of requests, not dollars. With `auto` and up to 10
+  results, $10 lasts about 1,400 requests (`SEEKRELAY_QUOTA_EXA=1400`). Asking for more
+  results costs more per request, so lower the quota: at 20 results $10 lasts about 588.
+* Measured on 2026-12-03 through the `costDollars` field of Exa's answer, with highlights
+  (the default): $0.007 for 10 results and $0.017 for 20. That field is Exa's estimate, not
+  a record of the charge; the dashboard shows what was billed.
 
 ### Strengths / limits
 
