@@ -81,9 +81,11 @@ class FakeProvider(SearchProvider):
         ]
         return SearchResponse(query=query, provider=self.name, results=results)
 
-    async def extract(self, urls: Sequence[str], *, advanced: bool = False) -> ExtractResponse:
+    async def extract(
+        self, urls: Sequence[str], *, advanced: bool = False, format: str = "markdown"
+    ) -> ExtractResponse:
         if not self.supports_extract:
-            return await super().extract(urls, advanced=advanced)
+            return await super().extract(urls, advanced=advanced, format=format)
         outcome = self._next()
         if isinstance(outcome, Exception):
             raise outcome
