@@ -6,6 +6,64 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0a1] - 2026-12-14
+
+A pre-release of the own page extractor. `pip install seekrelay` keeps installing 0.4.1;
+this version needs `pip install --pre "seekrelay[extract]"`.
+
+### Not yet in this pre-release
+- robots.txt is not read yet: provider `local` fetches a page whatever the site's
+  robots.txt says. Planned for 0.5.0, respected by default.
+- The documentation in `docs/` and the README still describe 0.4.1; this entry and
+  `.env.example` describe the new settings.
+- Images and links in page text are not cleaned up for prompts yet.
+
+### Added
+- Provider `local`: fetches and extracts pages in this process, with no key, no cost and
+  no third party. It needs the new optional extra `extract` (trafilatura); without the
+  extra it is skipped like a provider without a key. It cannot search.
+  - Every connection is checked where the socket is opened: public addresses and allowed
+    ports only, so a DNS answer that changes between check and connect cannot reach a
+    private address. Redirects are followed one by one (at most 5), and every hop passes
+    the same checks.
+  - No proxies from the environment, no cookies, no credentials. Only gzip and deflate are
+    accepted and unpacked with a hard size limit. One time limit covers the download with
+    its redirects.
+  - Elements hidden from readers (`hidden`, `aria-hidden`, inline `display:none` and
+    `visibility:hidden`, closed dialogs, `noscript`, `template`, scripts, styles) are
+    removed before extraction. The body is decoded strictly or fails with `bad_encoding`.
+    Parsing runs in a separate thread under a time limit.
+  - A URL that fails is listed in `failed` with a short code (`http_403`, `timeout`,
+    `not_html`, `blocked_address`, `interstitial`, `empty` and others); the call itself
+    fails only on a bad request. Messages carry the code, never the URL.
+  - A 429 answer with a `Retry-After` of at most 5 seconds is waited out once.
+- Per-URL fallback in `extract`: a URL that `local` could not fetch goes on to the next
+  provider that can extract (Tavily) for the codes in `SEEKRELAY_EXTRACT_FALLBACK`. Default:
+  `http_401`, `http_403`, `http_429`, `http_5xx`, `timeout`, `not_html`, `too_large`,
+  `bad_encoding`, `bad_redirect`, `empty`, `interstitial`, `extract_timeout`,
+  `extract_error`. `none` turns it off, `default,tls_error` extends the list. `blocked_*` and
+  `robots_*` are never handed on; naming them is a configuration error. The answers come
+  back as one response in the order of the URLs, and credits are counted only for the URLs
+  each provider was sent.
+- Settings for `local`: `SEEKRELAY_FETCH_MAX_MB` (default 4), `SEEKRELAY_FETCH_PORTS`
+  (default `80,443`), `SEEKRELAY_FETCH_RETRY_429` (default 5 seconds, `0` turns the retry
+  off, at most 60) and `SEEKRELAY_EXTRACT_FALLBACK`. The download time limit is
+  `SEEKRELAY_TIMEOUT`, and the downloads in flight are `SEEKRELAY_MAX_CONCURRENCY`.
+- `extract(..., format="markdown" | "text")` and the same for `extract_sync` and Tavily.
+- `ExtractedPage`: `final_url`, `title`, `published_at`, `fetched_at`, `truncated` (always
+  false for now) and `content_sha256`. `ExtractResponse.providers` lists every provider
+  that returned pages; `provider` is the first of them.
+- `SearchProvider.supports_search` and `SearchProvider.forwards()`.
+- CLI: `seekrelay extract` names each page's provider when the answer is mixed.
+
+### Changed
+- The default order is `local,tavily,brave,exa,searxng`. With the extra installed, `local`
+  is tried first for `extract`; `search` passes over providers that cannot search. A relay
+  with no provider that can search raises `ConfigurationError` from `search`.
+- `.env.example` lists `local` first and documents its settings.
+- `ExtractResponse.to_llm_context()` adds its backup note also when the pages come from
+  more than one provider.
+
 ## [0.4.1] - 2026-12-03
 
 A release of fixes: no setting changes its meaning.
