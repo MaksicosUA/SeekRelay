@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 import sys
@@ -1067,3 +1068,51 @@ def test_relay_search_raises_the_same_errors() -> None:
         await relay.aclose()
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- extracted pages
+
+
+def test_extracted_page_optional_fields_default_to_empty() -> None:
+    page = ExtractedPage("https://a.example/", "text", "tavily")
+    assert page.final_url is None
+    assert page.title is None
+    assert page.published_at is None
+    assert page.fetched_at is None
+    assert page.truncated is False
+
+
+def test_extracted_page_content_sha256() -> None:
+    page = ExtractedPage("https://a.example/", "text", "tavily")
+    assert page.content_sha256 == hashlib.sha256(b"text").hexdigest()
+
+
+def test_extracted_page_content_sha256_tolerates_a_lone_surrogate() -> None:
+    digest = ExtractedPage("https://a.example/", "a\ud800b", "tavily").content_sha256
+    assert len(digest) == 64
+
+
+def test_extracted_page_to_dict_keys() -> None:
+    page = ExtractedPage("https://a.example/", "text", "tavily")
+    assert list(page.to_dict()) == [
+        "url",
+        "content",
+        "provider",
+        "final_url",
+        "title",
+        "published_at",
+        "fetched_at",
+        "truncated",
+        "content_sha256",
+    ]
+
+
+def test_extract_response_providers_default_to_empty() -> None:
+    response = ExtractResponse(provider="tavily", pages=[])
+    assert response.providers == ()
+    assert response.to_dict()["providers"] == []
+
+
+def test_extract_response_providers_lists_every_provider() -> None:
+    response = ExtractResponse(provider="local", pages=[], providers=("local", "tavily"))
+    assert response.to_dict()["providers"] == ["local", "tavily"]
