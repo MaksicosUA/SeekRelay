@@ -19,6 +19,28 @@ async with SeekRelay.from_env() as relay:
 If Tavily runs out of credits, the same call is served by Brave; if Brave is rate-limited,
 by Exa or your own SearXNG. Application code never changes.
 
+## What sets it apart
+
+Reliable, safe web search for an AI agent in one line: queries with personal data never leave
+the process, the budget does not burn out, and the agent keeps working when a provider runs
+out of quota.
+
+- **A refused query is not passed on.** When a provider rejects a query (HTTP 400 or 422),
+  the call stops instead of moving to the next provider: the query may have been refused for
+  what it contains, and sending it on would hand it to another third party. Errors about the
+  provider itself (quota, bad key, outage) move the call on.
+- **Personal data stays in the process.** The PII guard is on by default and refuses queries,
+  domain filters and URLs with e-mails, card numbers, IBANs or secrets before any request.
+- **Output that is safe to give a model.** `to_llm_context()` removes invisible characters,
+  escapes all web text and marks it as untrusted.
+- **The agent keeps working.** Retries for passing errors, a paused provider after a used-up
+  quota or a bad key, the next provider in your order, and a time budget for the whole call.
+- **The budget is under control.** Monthly quotas per provider, a calls-per-minute cap and a
+  cache for repeated queries.
+
+A provider's own SDK talks to that one provider; everything above is what you would otherwise
+build around it yourself.
+
 ## How it works
 
 <picture>
