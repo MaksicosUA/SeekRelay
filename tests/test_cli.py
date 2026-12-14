@@ -1394,3 +1394,27 @@ async def test_relay_logs_no_unsafe_provider_text(caplog: pytest.LogCaptureFixtu
     _assert_clean("\n".join(messages))
     # Only the logs are cleaned: callers still get what the provider said.
     assert failure.value.attempts[0].message == _HOSTILE
+
+
+def test_a_mixed_extract_names_the_provider_of_each_page(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pages = [
+        ExtractedPage("https://a.example/", "a", "local"),
+        ExtractedPage("https://b.example/", "b", "tavily"),
+    ]
+    _print_extract(ExtractResponse("local", pages, providers=("local", "tavily")), "text")
+    out = capsys.readouterr().out
+    assert out.startswith("[local+tavily] 2 pages")
+    assert "=== https://a.example/ (1 chars) · local" in out
+    assert "=== https://b.example/ (1 chars) · tavily" in out
+
+
+def test_a_single_provider_extract_keeps_the_short_header(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    page = ExtractedPage("https://a.example/", "a", "local")
+    _print_extract(ExtractResponse("local", [page], providers=("local",)), "text")
+    out = capsys.readouterr().out
+    assert out.startswith("[local] 1 pages")
+    assert "· local" not in out

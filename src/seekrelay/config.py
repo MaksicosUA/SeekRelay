@@ -11,6 +11,16 @@ Variables (all optional except at least one provider's credentials):
                                 ``0``). Default ``4``.
 ``SEEKRELAY_FETCH_PORTS``       ``local``: ports it may connect to, comma-separated.
                                 Default ``80,443``.
+``SEEKRELAY_FETCH_RETRY_429``   ``local``: longest ``Retry-After`` in seconds (at most
+                                ``60``) waited out for one more try after a 429 answer;
+                                ``0`` turns it off. Default ``5``.
+``SEEKRELAY_EXTRACT_FALLBACK``  ``local``: failure codes for which a URL goes on to the next
+                                provider that can extract, comma-separated; ``default``
+                                adds the default list, ``none`` turns it off. Default:
+                                ``http_401,http_403,http_429,http_5xx,timeout,not_html,
+                                too_large,bad_encoding,bad_redirect,empty,interstitial,
+                                extract_timeout,extract_error``. ``blocked_*`` and
+                                ``robots_*`` are refused: never forwarded.
 ``TAVILY_API_KEY``              Enables Tavily.
 ``TAVILY_INCLUDE_ANSWER``       ``true`` to request Tavily's short answer.
 ``BRAVE_API_KEY``               Enables Brave (``BRAVE_SEARCH_API_KEY`` also works).
@@ -60,6 +70,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from ._fallback import DEFAULT_FALLBACK_REASONS, check_fallback_reasons
 from .errors import ConfigurationError, NoProviderConfiguredError
 from .pii import PIIGuard
 from .providers import (
@@ -97,6 +108,7 @@ _CREDENTIALS: dict[str, tuple[str, ...]] = {
 }
 _PORT_RE = re.compile(r"[0-9]{1,5}")
 DEFAULT_LOCAL_PARALLEL = 8  # downloads at once when SEEKRELAY_MAX_CONCURRENCY is 0 (no cap)
+MAX_RETRY_429_WAIT = 60.0  # seconds: SEEKRELAY_FETCH_RETRY_429 above this is refused
 _SKIPPED_LOG_ATTR = "seekrelay_skipped"
 """Set on the log record of a skipped provider, so that ``seekrelay providers`` can leave it out
 (it prints the same as a ``skipped:`` line)."""
@@ -292,12 +304,40 @@ def _fetch_settings(env: Mapping[str, str], common: Mapping[str, Any]) -> dict[s
                 "SEEKRELAY_FETCH_PORTS must be port numbers from 1 to 65535, comma-separated"
             )
         ports.append(port)
+    retry_429 = _number(env, "SEEKRELAY_FETCH_RETRY_429", 5.0)
+    if retry_429 > MAX_RETRY_429_WAIT:
+        raise ConfigurationError(
+            f"SEEKRELAY_FETCH_RETRY_429 must be at most {MAX_RETRY_429_WAIT:g} seconds"
+        )
     return {
         "max_bytes": max(1, int(max_mb * 1024 * 1024)),
         "ports": tuple(dict.fromkeys(ports)),
         "fetch_timeout": common["timeout"],
         "max_parallel": common["max_concurrency"] or DEFAULT_LOCAL_PARALLEL,
+        "retry_429_wait": float(retry_429),
+        "fallback_on": _fallback_reasons(env),
     }
+
+
+def _fallback_reasons(env: Mapping[str, str]) -> frozenset[str]:
+    """``SEEKRELAY_EXTRACT_FALLBACK`` as a set of failure codes; the value is never quoted."""
+    name = "SEEKRELAY_EXTRACT_FALLBACK"
+    items = parse_csv(env.get(name))
+    if not items:
+        return DEFAULT_FALLBACK_REASONS
+    if any(item == "none" or item in _FALSE for item in items):
+        if len(items) > 1:
+            raise ConfigurationError(f"{name}: none cannot be combined with reason codes")
+        return frozenset()
+    reasons = set(DEFAULT_FALLBACK_REASONS) if "default" in items else set()
+    problem: str | None = None
+    try:
+        reasons |= check_fallback_reasons(item for item in items if item != "default")
+    except ValueError as exc:
+        problem = str(exc)
+    if problem is not None:  # raised here, so the ValueError is not kept as __context__
+        raise ConfigurationError(f"{name}: {problem}")
+    return frozenset(reasons)
 
 
 def _skipped_providers(

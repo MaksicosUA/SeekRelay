@@ -28,6 +28,7 @@ import httpx
 from ._netguard import DEFAULT_PORTS, BlockedAddressError, GuardedBackend, Resolver, resolve
 from ._version import __version__
 from .models import validate_public_url
+from .providers.base import parse_retry_after
 
 __all__ = [
     "DEFAULT_MAX_BYTES",
@@ -53,12 +54,17 @@ class FetchError(Exception):
     Codes: ``blocked_url``, ``blocked_address``, ``blocked_port``, ``bad_redirect``,
     ``too_many_redirects``, ``http_<status>``, ``not_html``, ``too_large``, ``bad_encoding``,
     ``timeout``, ``tls_error``, ``network_error``.
+
+    ``retry_after`` is the server's ``Retry-After`` in seconds on a 429 answer, else ``None``.
     """
 
-    def __init__(self, reason: str, status_code: int | None = None) -> None:
+    def __init__(
+        self, reason: str, status_code: int | None = None, *, retry_after: float | None = None
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +196,10 @@ class PageFetcher:
                 if status in _REDIRECTS:
                     return status, received, b""
                 if not 200 <= status < 300:
-                    raise FetchError(f"http_{status}", status)
+                    wait = None
+                    if status == 429:
+                        wait = parse_retry_after(_first(received, "retry-after"))
+                    raise FetchError(f"http_{status}", status, retry_after=wait)
                 if _content_type(received)[0] not in accept:
                     raise FetchError("not_html", status)
                 declared = _first(received, "content-length")

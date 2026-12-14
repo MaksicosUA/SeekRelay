@@ -31,7 +31,13 @@ from ..errors import (
     ResponseFormatError,
     UnsupportedOperationError,
 )
-from ..models import ExtractResponse, SearchQuery, SearchResponse, is_http_url
+from ..models import (
+    ExtractResponse,
+    FailedExtraction,
+    SearchQuery,
+    SearchResponse,
+    is_http_url,
+)
 
 __all__ = [
     "DEFAULT_MAX_CONCURRENCY",
@@ -226,6 +232,13 @@ class SearchProvider(ABC):
     def extract_credits(self, response: ExtractResponse, *, advanced: bool = False) -> float:
         """What one successful ``extract`` call cost, in the provider's own units."""
         return 1.0
+
+    def forwards(self, failure: FailedExtraction) -> bool:
+        """True when the next provider that can extract may try a URL this one failed on.
+
+        ``False`` by default: a URL another provider refused stays where it is.
+        """
+        return False
 
     async def fetch_usage(self) -> ProviderUsage | None:
         """Ask the provider how much of its key's period is used. ``None``: it cannot say."""

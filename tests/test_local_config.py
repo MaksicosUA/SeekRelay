@@ -213,3 +213,33 @@ async def test_extract_refuses_an_unknown_format_before_any_provider() -> None:
     assert "html" not in str(info.value)
     assert provider.calls == 0
     await relay.aclose()
+
+
+async def test_fallback_settings_reach_the_provider(with_extra: None) -> None:
+    env = {"SEEKRELAY_EXTRACT_FALLBACK": "default,tls_error", "SEEKRELAY_FETCH_RETRY_429": "0"}
+    (local,) = build_providers_from_env(env)
+    assert "tls_error" in local.fallback_on  # type: ignore[attr-defined]
+    assert "http_403" in local.fallback_on  # type: ignore[attr-defined]
+    assert local._retry_429_wait == 0  # type: ignore[attr-defined]
+    await local.aclose()
+
+    (local,) = build_providers_from_env({"SEEKRELAY_EXTRACT_FALLBACK": "none"})
+    assert local.fallback_on == frozenset()  # type: ignore[attr-defined]
+    assert local._retry_429_wait == 5  # type: ignore[attr-defined]
+    await local.aclose()
+
+
+@pytest.mark.parametrize("value", ["61", "-1", "soon", "inf"])
+def test_bad_retry_429_settings_name_the_variable_not_the_value(
+    with_extra: None, value: str
+) -> None:
+    with pytest.raises(ConfigurationError) as info:
+        build_providers_from_env({"SEEKRELAY_FETCH_RETRY_429": value})
+    assert "SEEKRELAY_FETCH_RETRY_429" in str(info.value)
+    assert value not in str(info.value)
+    assert info.value.__context__ is None
+
+
+def test_a_never_forwarded_reason_stops_the_configuration(with_extra: None) -> None:
+    with pytest.raises(ConfigurationError, match="never sent"):
+        build_providers_from_env({"SEEKRELAY_EXTRACT_FALLBACK": "blocked_address"})

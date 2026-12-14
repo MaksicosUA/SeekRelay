@@ -267,3 +267,176 @@ async def test_a_failure_never_repeats_the_url() -> None:
 
     assert len(response.failed) == 1
     assert "SECRET" not in response.failed[0].error
+
+
+# --- one more try after 429, and which failures go on -----------------------------------------
+
+
+class SequenceFetcher:
+    """Answers each URL from a list of outcomes, one per call."""
+
+    def __init__(self, script: dict[str, list[FetchedPage | FetchError]]) -> None:
+        self._script = script
+        self.calls: list[str] = []
+
+    async def fetch(
+        self, url: str, *, max_bytes: int | None = None, accept: object = None
+    ) -> FetchedPage:
+        self.calls.append(url)
+        outcome = self._script[url].pop(0)
+        if isinstance(outcome, FetchError):
+            raise outcome
+        return outcome
+
+    async def aclose(self) -> None:
+        pass
+
+
+class RecordingSleep:
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+
+
+def too_many(retry_after: float | None) -> FetchError:
+    return FetchError("http_429", 429, retry_after=retry_after)
+
+
+URL = "https://example.com/busy"
+
+
+def busy_provider(
+    script: list[FetchedPage | FetchError], sleep: RecordingSleep, **options: object
+) -> tuple[LocalProvider, SequenceFetcher]:
+    fetcher = SequenceFetcher({URL: script})
+    provider = LocalProvider(
+        fetcher=fetcher,  # type: ignore[arg-type]
+        extractor=FakeExtractor({URL: PageText("text")}),  # type: ignore[arg-type]
+        clock=fixed_clock,
+        sleep=sleep,
+        **options,  # type: ignore[arg-type]
+    )
+    return provider, fetcher
+
+
+async def test_a_short_retry_after_gets_one_more_try() -> None:
+    sleep = RecordingSleep()
+    provider, fetcher = busy_provider([too_many(2), fetched(URL)], sleep)
+    response = await provider.extract([URL])
+    assert [page.url for page in response.pages] == [URL]
+    assert sleep.waits == [2]
+    assert fetcher.calls == [URL, URL]
+
+
+async def test_only_one_more_try() -> None:
+    sleep = RecordingSleep()
+    provider, fetcher = busy_provider([too_many(1), too_many(1), fetched(URL)], sleep)
+    response = await provider.extract([URL])
+    assert [failure.error for failure in response.failed] == ["http_429"]
+    assert len(fetcher.calls) == 2
+
+
+@pytest.mark.parametrize("retry_after", [None, 5.5, 3600.0])
+async def test_no_retry_without_a_short_retry_after(retry_after: float | None) -> None:
+    sleep = RecordingSleep()
+    provider, fetcher = busy_provider([too_many(retry_after), fetched(URL)], sleep)
+    response = await provider.extract([URL])
+    assert [failure.error for failure in response.failed] == ["http_429"]
+    assert (sleep.waits, fetcher.calls) == ([], [URL])
+
+
+async def test_the_longest_wait_is_a_setting_and_zero_turns_it_off() -> None:
+    sleep = RecordingSleep()
+    provider, _ = busy_provider([too_many(8), fetched(URL)], sleep, retry_429_wait=10)
+    assert (await provider.extract([URL])).pages
+    provider, fetcher = busy_provider([too_many(0), fetched(URL)], sleep, retry_429_wait=0)
+    assert [f.error for f in (await provider.extract([URL])).failed] == ["http_429"]
+    assert fetcher.calls == [URL]
+
+
+async def test_other_statuses_are_not_retried() -> None:
+    sleep = RecordingSleep()
+    error = FetchError("http_503", 503, retry_after=1)
+    provider, fetcher = busy_provider([error, fetched(URL)], sleep)
+    assert [f.error for f in (await provider.extract([URL])).failed] == ["http_503"]
+    assert fetcher.calls == [URL]
+
+
+async def test_no_retry_when_the_call_ends_before_the_wait() -> None:
+    from seekrelay.providers.base import CALL_DEADLINE
+
+    sleep = RecordingSleep()
+    provider, fetcher = busy_provider([too_many(3), fetched(URL)], sleep)
+    loop = asyncio.get_running_loop()
+    token = CALL_DEADLINE.set(loop.time() + 2)
+    try:
+        response = await provider.extract([URL])
+    finally:
+        CALL_DEADLINE.reset(token)
+    assert [failure.error for failure in response.failed] == ["http_429"]
+    assert (sleep.waits, fetcher.calls) == ([], [URL])
+
+
+async def test_the_download_slot_is_free_while_waiting() -> None:
+    other = "https://example.com/other"
+    fetcher = SequenceFetcher({URL: [too_many(1), fetched(URL)], other: [fetched(other)]})
+    order: list[str] = []
+
+    async def sleep(seconds: float) -> None:
+        order.append("waiting")
+        await asyncio.sleep(0.05)  # the other URL is fetched meanwhile, through the one slot
+        order.append("waited")
+
+    provider = LocalProvider(
+        fetcher=fetcher,  # type: ignore[arg-type]
+        extractor=FakeExtractor({URL: PageText("a"), other: PageText("b")}),  # type: ignore[arg-type]
+        clock=fixed_clock,
+        max_parallel=1,
+        sleep=sleep,
+    )
+    response = await provider.extract([URL, other])
+    assert len(response.pages) == 2
+    assert fetcher.calls == [URL, other, URL]
+    assert order == ["waiting", "waited"]
+
+
+def test_fallback_on_defaults_and_can_be_turned_off() -> None:
+    from seekrelay._fallback import DEFAULT_FALLBACK_REASONS
+    from seekrelay.models import FailedExtraction
+
+    default = LocalProvider(fetcher=FakeFetcher({}), extractor=FakeExtractor({}))  # type: ignore[arg-type]
+    assert default.fallback_on == DEFAULT_FALLBACK_REASONS
+    assert default.forwards(FailedExtraction(URL, "http_403"))
+    assert not default.forwards(FailedExtraction(URL, "http_404"))
+    assert not default.forwards(FailedExtraction(URL, "blocked_address"))
+    assert not default.forwards(FailedExtraction(URL, "tls_error"))
+
+    off = LocalProvider(fetcher=FakeFetcher({}), extractor=FakeExtractor({}), fallback_on=())  # type: ignore[arg-type]
+    assert not off.forwards(FailedExtraction(URL, "http_403"))
+
+    wider = LocalProvider(
+        fetcher=FakeFetcher({}),  # type: ignore[arg-type]
+        extractor=FakeExtractor({}),  # type: ignore[arg-type]
+        fallback_on=["tls_error"],
+    )
+    assert wider.forwards(FailedExtraction(URL, "tls_error"))
+    assert not wider.forwards(FailedExtraction(URL, "http_403"))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"fallback_on": ["blocked_address"]},
+        {"fallback_on": ["robots_disallowed"]},
+        {"fallback_on": ["nonsense"]},
+        {"fallback_on": "http_403"},
+        {"retry_429_wait": -1},
+        {"retry_429_wait": float("nan")},
+        {"retry_429_wait": float("inf")},
+    ],
+)
+def test_bad_fallback_settings_are_refused(options: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        LocalProvider(fetcher=FakeFetcher({}), extractor=FakeExtractor({}), **options)  # type: ignore[arg-type]

@@ -5,18 +5,28 @@ Needs ``pip install seekrelay[extract]``. Every URL is downloaded by
 checked hop by hop; size and time limits) and turned into its visible main text by
 :class:`~seekrelay._extract.TextExtractor`. A URL that fails is listed in ``failed`` with a
 short reason code; the call itself fails only on a bad request.
+
+A 429 answer with a short ``Retry-After`` gets one more try here. Failed URLs whose reason is in
+``fallback_on`` go on to the next provider that can extract (see :mod:`seekrelay._fallback`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import datetime, timezone
 
 from .._extract import DEFAULT_EXTRACT_TIMEOUT, ExtractionError, TextExtractor
+from .._fallback import DEFAULT_FALLBACK_REASONS, check_fallback_reasons, may_forward
 from .._netguard import DEFAULT_PORTS
-from .._webfetch import DEFAULT_FETCH_TIMEOUT, DEFAULT_MAX_BYTES, FetchError, PageFetcher
+from .._webfetch import (
+    DEFAULT_FETCH_TIMEOUT,
+    DEFAULT_MAX_BYTES,
+    FetchedPage,
+    FetchError,
+    PageFetcher,
+)
 from ..errors import InvalidRequestError, UnsupportedOperationError
 from ..models import (
     MAX_EXTRACT_URLS,
@@ -29,9 +39,10 @@ from ..models import (
 )
 from .base import EXTRACT_FORMATS, SearchProvider
 
-__all__ = ["DEFAULT_MAX_PARALLEL_FETCHES", "LocalProvider"]
+__all__ = ["DEFAULT_MAX_PARALLEL_FETCHES", "DEFAULT_RETRY_429_WAIT", "LocalProvider"]
 
 DEFAULT_MAX_PARALLEL_FETCHES = 8
+DEFAULT_RETRY_429_WAIT = 5.0  # seconds: the longest Retry-After worth one more try here
 _BUDGET_MARGIN = 0.05  # seconds: return finished pages before the relay cancels the call
 
 
@@ -52,8 +63,14 @@ class LocalProvider(SearchProvider):
         extract_timeout: Seconds for one page's text extraction.
         ports: Ports the fetcher may connect to.
         max_parallel: Downloads in flight at once; also the size of the connection pool.
+        fallback_on: Failure codes for which a URL goes on to the next provider that can
+            extract; ``None`` means :data:`~seekrelay._fallback.DEFAULT_FALLBACK_REASONS`, an
+            empty collection turns it off. ``blocked_*`` and ``robots_*`` raise ``ValueError``.
+        retry_429_wait: The longest ``Retry-After`` (seconds) of a 429 answer that is waited
+            out for one more try here; ``0`` turns the retry off.
         fetcher, extractor: Injection points for tests.
         clock: Returns the timestamp written into ``fetched_at``.
+        sleep: Waits before the retry after a 429; an injection point for tests.
     """
 
     name = "local"
@@ -68,14 +85,26 @@ class LocalProvider(SearchProvider):
         extract_timeout: float = DEFAULT_EXTRACT_TIMEOUT,
         ports: Collection[int] = DEFAULT_PORTS,
         max_parallel: int = DEFAULT_MAX_PARALLEL_FETCHES,
+        fallback_on: Collection[str] | None = None,
+        retry_429_wait: float = DEFAULT_RETRY_429_WAIT,
         fetcher: PageFetcher | None = None,
         extractor: TextExtractor | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
         # No super().__init__(): the base class would build an httpx.AsyncClient that reads the
         # proxy variables, and this provider never sends a request through it.
         if max_parallel < 1:
             raise ValueError("max_parallel must be at least 1")
+        if not 0 <= retry_429_wait < float("inf"):
+            raise ValueError("retry_429_wait must be a finite number, 0 or more")
+        if isinstance(fallback_on, str):
+            raise ValueError("fallback_on must be a collection of reason codes, not a string")
+        self._fallback_on = (
+            DEFAULT_FALLBACK_REASONS if fallback_on is None else check_fallback_reasons(fallback_on)
+        )
+        self._retry_429_wait = float(retry_429_wait)
+        self._sleep = sleep
         self._timeout = fetch_timeout
         self._slots = None
         self._owns_client = False
@@ -98,6 +127,15 @@ class LocalProvider(SearchProvider):
     def extract_credits(self, response: ExtractResponse, *, advanced: bool = False) -> float:
         """Pages fetched here cost nothing."""
         return 0.0
+
+    @property
+    def fallback_on(self) -> frozenset[str]:
+        """Failure codes for which a URL goes on to the next provider that can extract."""
+        return self._fallback_on
+
+    def forwards(self, failure: FailedExtraction) -> bool:
+        """True for a failure in ``fallback_on``; never for ``blocked_*`` or ``robots_*``."""
+        return may_forward(failure.error, self._fallback_on)
 
     async def aclose(self) -> None:
         if self._owns_fetcher:
@@ -155,8 +193,7 @@ class LocalProvider(SearchProvider):
 
     async def _one(self, url: str, format: str) -> ExtractedPage | FailedExtraction:
         try:
-            async with self._fetch_slots:
-                fetched = await self._fetcher.fetch(url)
+            fetched = await self._download(url)
             fetched_at = self._clock().isoformat(timespec="seconds")
             text = await self._extractor.extract(fetched, format=format)
         except (FetchError, ExtractionError) as exc:
@@ -170,3 +207,31 @@ class LocalProvider(SearchProvider):
             published_at=text.published_at,
             fetched_at=fetched_at,
         )
+
+    async def _download(self, url: str) -> FetchedPage:
+        """Download ``url``; after a 429 with a short ``Retry-After``, wait and try once more.
+
+        The download slot is given back while waiting.
+        """
+        async with self._fetch_slots:
+            try:
+                return await self._fetcher.fetch(url)
+            except FetchError as exc:
+                wait = self._wait_before_retry(exc)
+                if wait is None:
+                    raise
+        await self._sleep(wait)
+        async with self._fetch_slots:
+            return await self._fetcher.fetch(url)
+
+    def _wait_before_retry(self, exc: FetchError) -> float | None:
+        """Seconds to wait before one more try, or ``None`` when it is not worth it."""
+        wait = exc.retry_after
+        if not self._retry_429_wait or exc.status_code != 429 or wait is None:
+            return None
+        if wait > self._retry_429_wait:
+            return None
+        time_left = self._time_left()
+        if time_left is not None and wait >= time_left - _BUDGET_MARGIN:
+            return None  # the call ends before the wait does
+        return wait

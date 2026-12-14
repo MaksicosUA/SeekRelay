@@ -372,6 +372,10 @@ _BACKUP_NOTICE = (
     "Note: the preferred provider did not answer, so this comes from a backup provider "
     "and may be less complete."
 )
+_EXTRACT_BACKUP_NOTICE = (
+    "Note: not every provider answered for every page, so some pages may come from a backup "
+    "provider and be less complete."
+)
 
 
 # --------------------------------------------------------------------------- query
@@ -816,8 +820,8 @@ class ExtractResponse:
         Attributes have a fixed limit of 1000 characters, URLs of :data:`MAX_URL_LENGTH`.
         """
         lines = [f'<web_pages provider="{_escape_attr(self.provider)}">', _UNTRUSTED_NOTICE]
-        if self.attempts:
-            lines.append(_BACKUP_NOTICE)
+        if self.attempts or len(self.providers) > 1:
+            lines.append(_EXTRACT_BACKUP_NOTICE)
         for page in self.pages:
             lines.append(f'<page url="{_escape_url(page.url)}">')
             lines.append(_escape_text(page.content, max_chars_per_page))

@@ -340,3 +340,20 @@ def test_settings_are_checked() -> None:
         PageFetcher(max_bytes=0)
     with pytest.raises(ValueError):
         PageFetcher(timeout=0)
+
+
+async def test_a_429_carries_its_retry_after() -> None:
+    web = Web({"93.184.215.14": http(429, [("Retry-After", "3")])})
+    error = await failure(web, "https://a.example/")
+    assert (error.reason, error.status_code, error.retry_after) == ("http_429", 429, 3.0)
+
+
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [(429, []), (429, [("Retry-After", "soon")]), (503, [("Retry-After", "3")])],
+)
+async def test_retry_after_is_only_read_from_a_429(
+    status: int, headers: list[tuple[str, str]]
+) -> None:
+    web = Web({"93.184.215.14": http(status, headers)})
+    assert (await failure(web, "https://a.example/")).retry_after is None
