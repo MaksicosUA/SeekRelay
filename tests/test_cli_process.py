@@ -185,7 +185,8 @@ def test_closed_stdout_ends_with_code_4_and_one_line(
 
 def _failing_commands(base_url: str) -> list[tuple[list[str], dict[str, str], int]]:
     return [
-        (["providers"], {}, 2),  # no provider configured
+        # No provider configured ("local" left out: it needs no key when the extra is there).
+        (["providers"], {"SEEKRELAY_PROVIDERS": "tavily,brave,exa,searxng"}, 2),
         (["search", "jobs for jane@corp.example"], {"SEARXNG_BASE_URL": base_url}, 3),
         (["no-such-command"], {}, 2),  # argparse's usage error
         (

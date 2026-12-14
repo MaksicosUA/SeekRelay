@@ -10,6 +10,7 @@ Quick start::
 """
 
 import logging
+from typing import TYPE_CHECKING, Any
 
 from ._version import __version__
 from .cache import TTLCache
@@ -60,8 +61,20 @@ from .providers import (
     SearchProvider,
     SearXNGProvider,
     TavilyProvider,
+    load_local_provider,
 )
 from .relay import RetryPolicy, SeekRelay
+
+if TYPE_CHECKING:
+    from .providers.local import LocalProvider  # noqa: F401  (resolved by __getattr__)
+
+
+def __getattr__(name: str) -> Any:
+    # LocalProvider needs the extract extra, so it is imported on first use only.
+    if name == "LocalProvider":
+        return load_local_provider()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Library convention: emit nothing unless the application configures logging.
 logging.getLogger("seekrelay").addHandler(logging.NullHandler())

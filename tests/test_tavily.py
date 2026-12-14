@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 
 import httpx
 import pytest
@@ -394,3 +395,34 @@ async def test_extract_keeps_finished_batches_when_the_time_budget_runs_out() ->
     assert isinstance(response.batch_error, TimeBudgetExceededError)
     assert relay.cooldown_remaining("tavily") == 0
     await relay.aclose()
+
+
+def _extract_handler(request: httpx.Request) -> httpx.Response:
+    urls = json.loads(request.content)["urls"]
+    return httpx.Response(200, json={"results": [{"url": u, "raw_content": "x"} for u in urls]})
+
+
+async def test_extract_sends_markdown_by_default(
+    recorder_factory: Callable[..., Recorder],
+) -> None:
+    rec = recorder_factory(_extract_handler)
+    await provider(rec).extract(["https://example.com/1"])
+    assert rec.last_json()["format"] == "markdown"
+
+
+async def test_extract_sends_the_chosen_format(
+    recorder_factory: Callable[..., Recorder],
+) -> None:
+    rec = recorder_factory(_extract_handler)
+    await provider(rec).extract(["https://example.com/1"], format="text")
+    assert rec.last_json()["format"] == "text"
+
+
+async def test_extract_refuses_an_unknown_format(
+    recorder_factory: Callable[..., Recorder],
+) -> None:
+    rec = recorder_factory(httpx.Response(200, json={"results": []}))
+    with pytest.raises(InvalidRequestError) as info:
+        await provider(rec).extract(["https://example.com/1"], format="html")
+    assert "html" not in str(info.value)  # the refused value is never repeated
+    assert rec.requests == []

@@ -8,6 +8,7 @@ provider-specific payloads.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import html
 import ipaddress
 import re
@@ -370,6 +371,10 @@ _UNTRUSTED_NOTICE = (
 _BACKUP_NOTICE = (
     "Note: the preferred provider did not answer, so this comes from a backup provider "
     "and may be less complete."
+)
+_EXTRACT_BACKUP_NOTICE = (
+    "Note: not every provider answered for every page, so some pages may come from a backup "
+    "provider and be less complete."
 )
 
 
@@ -737,9 +742,33 @@ class ExtractedPage:
     url: str
     content: str
     provider: str
+    final_url: str | None = None
+    title: str | None = None
+    published_at: str | None = None
+    fetched_at: str | None = None
+    truncated: bool = False
+
+    @property
+    def content_sha256(self) -> str:
+        """Hex SHA-256 of the content, so a caller can tell two fetches of a page apart.
+
+        ``surrogatepass``: text that came from JSON may hold a lone surrogate, which plain
+        UTF-8 refuses to encode.
+        """
+        return hashlib.sha256(self.content.encode("utf-8", "surrogatepass")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
-        return {"url": self.url, "content": self.content, "provider": self.provider}
+        return {
+            "url": self.url,
+            "content": self.content,
+            "provider": self.provider,
+            "final_url": self.final_url,
+            "title": self.title,
+            "published_at": self.published_at,
+            "fetched_at": self.fetched_at,
+            "truncated": self.truncated,
+            "content_sha256": self.content_sha256,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,7 +786,8 @@ class ExtractResponse:
 
     ``batch_error`` is set when some batches failed and others succeeded: the error of the
     failed ones (an exhausted quota first), without its traceback. The relay uses it to pause
-    the provider; the URLs themselves are in ``failed``.
+    the provider; the URLs themselves are in ``failed``. ``providers`` names every provider
+    that returned pages; ``provider`` is the first of them.
     """
 
     provider: str
@@ -765,11 +795,13 @@ class ExtractResponse:
     failed: list[FailedExtraction] = field(default_factory=list)
     latency_ms: float = 0.0
     attempts: tuple[ProviderAttempt, ...] = field(default_factory=tuple)
+    providers: tuple[str, ...] = field(default_factory=tuple)
     batch_error: ProviderError | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "provider": self.provider,
+            "providers": list(self.providers),
             "latency_ms": round(self.latency_ms, 1),
             "attempts": [a.to_dict() for a in self.attempts],
             "pages": [p.to_dict() for p in self.pages],
@@ -788,8 +820,8 @@ class ExtractResponse:
         Attributes have a fixed limit of 1000 characters, URLs of :data:`MAX_URL_LENGTH`.
         """
         lines = [f'<web_pages provider="{_escape_attr(self.provider)}">', _UNTRUSTED_NOTICE]
-        if self.attempts:
-            lines.append(_BACKUP_NOTICE)
+        if self.attempts or len(self.providers) > 1:
+            lines.append(_EXTRACT_BACKUP_NOTICE)
         for page in self.pages:
             lines.append(f'<page url="{_escape_url(page.url)}">')
             lines.append(_escape_text(page.content, max_chars_per_page))

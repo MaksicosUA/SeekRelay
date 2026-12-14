@@ -651,6 +651,7 @@ def test_a_default_provider_without_credentials_is_info(caplog: pytest.LogCaptur
     with caplog.at_level(logging.DEBUG, logger="seekrelay"):
         build_providers_from_env({"EXA_API_KEY": "exa-x"})
     assert _skip_logs(caplog) == [
+        (logging.INFO, "provider local skipped: the extract extra is not installed"),
         (logging.INFO, "provider tavily skipped: TAVILY_API_KEY is not set"),
         (logging.INFO, "provider brave skipped: BRAVE_API_KEY or BRAVE_SEARCH_API_KEY is not set"),
         (logging.INFO, "provider searxng skipped: SEARXNG_BASE_URL is not set"),

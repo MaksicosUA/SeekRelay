@@ -64,7 +64,9 @@ from .events import (
 )
 from .models import (
     MAX_EXTRACT_URLS,
+    ExtractedPage,
     ExtractResponse,
+    FailedExtraction,
     ProviderAttempt,
     SearchQuery,
     SearchResponse,
@@ -73,7 +75,7 @@ from .models import (
     validate_public_url,
 )
 from .pii import PIIGuard
-from .providers.base import CALL_DEADLINE, ProviderUsage, SearchProvider
+from .providers.base import CALL_DEADLINE, EXTRACT_FORMATS, ProviderUsage, SearchProvider
 from .quota import QuotaBook
 from .store import DiskStore
 
@@ -480,6 +482,7 @@ class SeekRelay:
                 a secret.
             LimitExceededError: ``max_requests_per_minute`` is used up.
             InvalidRequestError: a provider rejected the request (no fallback by default).
+            ConfigurationError: no configured provider can search (``local`` only extracts).
             AllProvidersFailedError: every provider failed or was in cooldown.
         """
         self._ensure_open()
@@ -527,11 +530,18 @@ class SeekRelay:
                 )
                 return hit
 
+        capable = [p for p in self._providers if p.supports_search]
+        if not capable:
+            raise ConfigurationError(
+                "None of the configured providers supports search "
+                f"(configured: {', '.join(self.provider_names)})"
+            )
+
         self._take_rate_limit("search")
         attempts: list[ProviderAttempt] = []
         empty_response: SearchResponse | None = None
         deadline = self._deadline(budget)
-        for provider in self._providers:
+        for provider in capable:
             await self._refresh_quota(provider, deadline)
             if self._skip(provider, "search", deadline, budget, attempts):
                 continue
@@ -596,23 +606,34 @@ class SeekRelay:
         urls: str | Sequence[str],
         *,
         advanced: bool = False,
+        format: str = "markdown",
         time_budget: float | _Unset | None = _UNSET,
     ) -> ExtractResponse:
-        """Fetch clean page content (Markdown) for one or more URLs.
+        """Fetch the clean text of one or more pages, as Markdown or (``format="text"``) plain text.
 
-        Only providers with ``supports_extract`` take part (so far only Tavily).
-        ``time_budget`` works as in :meth:`search`.
+        Only providers with ``supports_extract`` take part (``local`` and Tavily), in order.
+        The first one that answers gets every URL; a URL it failed on goes on to the next one
+        only when the provider allows it (:meth:`~seekrelay.providers.base.SearchProvider.forwards`:
+        ``local`` for the reasons in its ``fallback_on``, never for ``blocked_*`` or
+        ``robots_*``; Tavily never). Pages and failures of all of them come back in one
+        response, in the order of ``urls``: ``provider`` is the first that returned pages,
+        ``providers`` all of them, and credits are counted per provider for what it was sent.
+        If a later provider refuses the URLs handed on, the pages already fetched still come
+        back and the refusal is in ``attempts``. ``time_budget`` works as in :meth:`search`.
 
         Raises:
             ValueError: a URL is not an absolute public http(s) URL or is longer than
-                :data:`~seekrelay.models.MAX_URL_LENGTH`, or there are more than
-                :data:`~seekrelay.models.MAX_EXTRACT_URLS` URLs.
+                :data:`~seekrelay.models.MAX_URL_LENGTH`, there are more than
+                :data:`~seekrelay.models.MAX_EXTRACT_URLS` URLs, or ``format`` is neither
+                ``"markdown"`` nor ``"text"``.
             QueryRejectedError: a URL contains personal data or a secret.
             LimitExceededError: ``max_requests_per_minute`` is used up.
             ConfigurationError: no configured provider supports extraction.
             AllProvidersFailedError: every capable provider failed.
         """
         self._ensure_open()
+        if format not in EXTRACT_FORMATS:
+            raise ValueError("format must be 'markdown' or 'text'")
         budget = self._resolve_budget(time_budget)
         url_list = [urls] if isinstance(urls, str) else list(urls)
         cleaned = list(dict.fromkeys(validate_public_url(u) for u in url_list))
@@ -640,21 +661,36 @@ class SeekRelay:
 
         self._take_rate_limit("extract")
         attempts: list[ProviderAttempt] = []
+        pending = cleaned  # URLs the next provider is asked for
+        pages: list[ExtractedPage] = []
+        failures: dict[str, FailedExtraction] = {}  # the latest failure of each URL
+        served: list[str] = []  # providers that returned pages, in order
+        answered: str | None = None  # the first provider that answered at all
+        latency_ms = 0.0
+        batch_error: ProviderError | None = None
         for provider in capable:
+            if not pending:
+                break
             await self._refresh_quota(provider, deadline)
             if self._skip(provider, "extract", deadline, budget, attempts):
                 continue
-            response = await self._call_provider(
-                provider,
-                "extract",
-                functools.partial(provider.extract, cleaned, advanced=advanced),
-                deadline,
-                budget,
-                attempts,
-            )
+            try:
+                response = await self._call_provider(
+                    provider,
+                    "extract",
+                    functools.partial(provider.extract, pending, advanced=advanced, format=format),
+                    deadline,
+                    budget,
+                    attempts,
+                )
+            except ProviderError:
+                if answered is None:
+                    raise
+                break  # refused the URLs handed on (in attempts): keep what came back before
             if response is None:
                 continue
-            self._succeeded(provider, "extract", response.latency_ms, backup=bool(attempts))
+            backup = bool(attempts) or answered is not None
+            self._succeeded(provider, "extract", response.latency_ms, backup=backup)
             await self._spend(
                 provider,
                 "extract",
@@ -663,8 +699,8 @@ class SeekRelay:
             if response.batch_error is not None:
                 # Some batches failed; an exhausted quota there must still pause the provider.
                 self._batch_failed(provider, response.batch_error)
-            response.attempts = tuple(attempts)
-            if attempts:
+                batch_error = batch_error or response.batch_error
+            if backup:
                 self._emit("fallback", "extract", provider=provider.name)
             self._emit(
                 "served",
@@ -674,8 +710,35 @@ class SeekRelay:
                 failed=len(response.failed),
                 latency_ms=response.latency_ms,
             )
-            return response
-        raise self._all_failed("extract", attempts)
+            answered = answered or provider.name
+            latency_ms += response.latency_ms
+            if response.pages and provider.name not in served:
+                served.append(provider.name)
+            pages.extend(response.pages)
+            for page in response.pages:
+                failures.pop(page.url, None)
+            forward: set[str] = set()
+            for failure in response.failed:
+                failures[failure.url] = failure
+                if provider.forwards(failure):
+                    forward.add(failure.url)
+            # Only the URLs this provider was asked for and failed on for a reason it forwards.
+            pending = [url for url in pending if url in forward]
+            if pending:
+                logger.info("extract: %d URLs go on to the next provider", len(pending))
+        if answered is None:
+            raise self._all_failed("extract", attempts)
+        order = {url: index for index, url in enumerate(cleaned)}
+        last = len(order)
+        return ExtractResponse(
+            provider=served[0] if served else answered,
+            pages=sorted(pages, key=lambda page: order.get(page.url, last)),
+            failed=sorted(failures.values(), key=lambda failure: order.get(failure.url, last)),
+            latency_ms=latency_ms,
+            attempts=tuple(attempts),
+            providers=tuple(served),
+            batch_error=batch_error,
+        )
 
     # ------------------------------------------------------------------ internals
 
@@ -1165,10 +1228,13 @@ class SeekRelay:
         urls: str | Sequence[str],
         *,
         advanced: bool = False,
+        format: str = "markdown",
         time_budget: float | _Unset | None = _UNSET,
     ) -> ExtractResponse:
         """Blocking version of :meth:`extract`."""
-        return self._run_sync(self.extract(urls, advanced=advanced, time_budget=time_budget))
+        return self._run_sync(
+            self.extract(urls, advanced=advanced, format=format, time_budget=time_budget)
+        )
 
     def _run_sync(self, coro: Coroutine[Any, Any, T]) -> T:
         try:

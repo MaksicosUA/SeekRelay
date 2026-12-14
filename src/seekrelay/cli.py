@@ -260,10 +260,13 @@ def _print_extract(response: ExtractResponse, fmt: str) -> None:
     if fmt == "llm":
         _emit(response.to_llm_context())
         return
-    _emit(f"[{response.provider}] {len(response.pages)} pages · {response.latency_ms:.0f} ms")
+    mixed = len(response.providers) > 1  # some URLs went on to a backup provider
+    label = "+".join(response.providers) if mixed else response.provider
+    _emit(f"[{label}] {len(response.pages)} pages · {response.latency_ms:.0f} ms")
     for page in response.pages:
         content = strip_invisible(page.content)  # before the cut, as in _shorten
-        _emit(f"\n=== {_line(page.url)} ({len(content)} chars)\n")
+        source = f" · {page.provider}" if mixed else ""
+        _emit(f"\n=== {_line(page.url)} ({len(content)} chars){source}\n")
         # Indented, so that no line of a page can pass for a header or a FAILED line.
         _emit(textwrap.indent(content[:2000], "   ") + ("\n…" if len(content) > 2000 else ""))
     for failure in response.failed:

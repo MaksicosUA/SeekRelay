@@ -42,3 +42,6 @@ CLAUDE.md
 
 # Diagrams for Excalidraw (local)
 Excalidraw/
+
+# aider (local model sessions)
+.aider*

@@ -39,7 +39,7 @@ from ..models import (
     optional_str,
     validate_public_url,
 )
-from .base import ProviderUsage, SearchProvider, require_https
+from .base import EXTRACT_FORMATS, ProviderUsage, SearchProvider, require_https
 
 __all__ = ["TAVILY_BASE_URL", "TAVILY_COUNTRY_NAMES", "TavilyProvider"]
 
@@ -339,7 +339,11 @@ class TavilyProvider(SearchProvider):
 
     # ------------------------------------------------------------------ extract
 
-    async def extract(self, urls: Sequence[str], *, advanced: bool = False) -> ExtractResponse:
+    async def extract(
+        self, urls: Sequence[str], *, advanced: bool = False, format: str = "markdown"
+    ) -> ExtractResponse:
+        if format not in EXTRACT_FORMATS:
+            raise InvalidRequestError(self.name, "format must be 'markdown' or 'text'")
         try:
             unique = list(dict.fromkeys(validate_public_url(u) for u in urls))
         except ValueError as exc:
@@ -353,7 +357,7 @@ class TavilyProvider(SearchProvider):
         batches = [
             unique[i : i + EXTRACT_BATCH_SIZE] for i in range(0, len(unique), EXTRACT_BATCH_SIZE)
         ]
-        outcomes = await self._run_batches(batches, advanced)
+        outcomes = await self._run_batches(batches, advanced, format)
 
         # If every batch failed, raise so the relay can retry or fall back. If some
         # succeeded, keep them (their credits are already spent) and report the URLs of
@@ -386,7 +390,7 @@ class TavilyProvider(SearchProvider):
         )
 
     async def _run_batches(
-        self, batches: list[list[str]], advanced: bool
+        self, batches: list[list[str]], advanced: bool, format: str
     ) -> list[tuple[list[ExtractedPage], list[FailedExtraction]] | BaseException]:
         """Run the batches side by side; with a time budget, stop just before it runs out.
 
@@ -395,7 +399,7 @@ class TavilyProvider(SearchProvider):
         """
         time_left = self._time_left()
         timeout = None if time_left is None else max(time_left - _BUDGET_MARGIN, 0.0)
-        tasks = [asyncio.ensure_future(self._extract_batch(b, advanced)) for b in batches]
+        tasks = [asyncio.ensure_future(self._extract_batch(b, advanced, format)) for b in batches]
         try:
             await asyncio.wait(tasks, timeout=timeout)
         finally:
@@ -411,7 +415,7 @@ class TavilyProvider(SearchProvider):
         ]
 
     async def _extract_batch(
-        self, urls: list[str], advanced: bool
+        self, urls: list[str], advanced: bool, format: str
     ) -> tuple[list[ExtractedPage], list[FailedExtraction]]:
         response = await self._send(
             "POST",
@@ -419,7 +423,7 @@ class TavilyProvider(SearchProvider):
             json={
                 "urls": urls,
                 "extract_depth": "advanced" if advanced else "basic",
-                "format": "markdown",
+                "format": format,
             },
             headers=self._headers(),
         )

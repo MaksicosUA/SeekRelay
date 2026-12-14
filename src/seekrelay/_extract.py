@@ -1,0 +1,346 @@
+"""Turn a downloaded HTML page into its visible main text. Needs ``pip install seekrelay[extract]``.
+
+- The body is decoded strictly: byte order mark, then the ``charset`` of the response, then
+  ``<meta charset>``, then UTF-8; a page none of them fits is detected, and a page nothing fits
+  fails with ``bad_encoding`` instead of turning into garbage.
+- Before extraction, everything a reader of the page does not see is removed: the ``hidden``
+  attribute, ``aria-hidden="true"``, inline ``display: none`` and ``visibility: hidden``, a closed
+  ``<dialog>``, ``<noscript>``, ``<template>``, ``<script>`` and ``<style>``. Text hidden by an
+  external style sheet cannot be seen without a browser and stays.
+- The main text is found by trafilatura, without images, links or reader comments, as markdown
+  or plain text.
+- Parsing runs in a daemon thread under a time limit and a limit on parallel parses. A parse
+  that never ends keeps its slot, so a hostile page cannot pile up threads, and does not keep
+  the interpreter from exiting.
+
+Failures raise :class:`ExtractionError` whose ``reason`` is a short code: ``bad_encoding``,
+``empty``, ``interstitial`` (a challenge, captcha or "enable JavaScript" page instead of the
+content), ``extract_timeout`` or ``extract_error``. Messages carry the code only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import contextlib
+import re
+import threading
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, TypeVar
+
+import lxml.html
+from charset_normalizer import from_bytes
+from lxml import etree
+
+with warnings.catch_warnings():
+    # trafilatura imports urllib3's SOCKS support for its own downloader, which we never use;
+    # without PySocks that import warns on every start.
+    warnings.simplefilter("ignore")
+    from trafilatura.core import bare_extraction, determine_returnstring
+    from trafilatura.metadata import Document
+    from trafilatura.settings import Extractor
+
+from ._webfetch import FetchedPage
+from .providers.base import EXTRACT_FORMATS
+
+__all__ = [
+    "DEFAULT_EXTRACT_TIMEOUT",
+    "DEFAULT_MAX_PARALLEL",
+    "ExtractionError",
+    "PageText",
+    "TextExtractor",
+    "decode_body",
+    "extract_text",
+]
+
+DEFAULT_EXTRACT_TIMEOUT = 10.0  # seconds per page, waiting for a free slot included
+DEFAULT_MAX_PARALLEL = 4
+INTERSTITIAL_MAX_WORDS = 200
+
+_T = TypeVar("_T")
+
+_BOMS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),  # before UTF-16 LE: it starts with the same two bytes
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+_META_CHARSET = re.compile(rb"<meta\b[^>]*?charset\s*=\s*[\"']?\s*([A-Za-z0-9._:\-]+)", re.I)
+_META_SCAN = 4096
+# What browsers do with these labels (WHATWG Encoding): the bytes 0x80-0x9F are windows-1252.
+_AS_WINDOWS_1252 = frozenset({"latin-1", "iso8859-1", "ascii"})
+# UTF-7 can spell markup without "<"; browsers refuse it, and so do we.
+_REFUSED_ENCODINGS = frozenset({"utf-7"})
+_MAX_REPLACED = 1 / 1000  # undecodable bytes tolerated in a declared encoding
+
+_XML_DECLARATION = re.compile(r"\A\s*<\?xml[^>]*\?>")
+_CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})\s?|(.))", re.S)
+_ALWAYS_HIDDEN = frozenset({"script", "style", "noscript", "template"})
+_KEPT_SCRIPTS = frozenset({"application/ld+json"})  # page facts (date, title), never shown
+
+# Markers of a page that stands in for the content. Checked only when the visible text is short.
+_INTERSTITIAL_MARKUP = (
+    "cf-browser-verification",
+    "challenge-platform",
+    "cf_chl_opt",
+    "g-recaptcha",
+    "h-captcha",
+    "px-captcha",
+    "captcha-delivery.com",
+    "_incapsula_resource",
+)
+_INTERSTITIAL_TEXT = (
+    "enable javascript",
+    "javascript is disabled",
+    "javascript is required",
+    "turn javascript on",
+    "access denied",
+    "verify you are human",
+    "verify you are a human",
+    "are you a robot",
+    "checking your browser",
+    "unusual traffic",
+    "enable cookies",
+    "just a moment",
+    "attention required",
+)
+
+
+class ExtractionError(Exception):
+    """No text was extracted. ``reason`` is a short code, the message is the same code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class PageText:
+    """The visible main text of a page and what the page says about itself."""
+
+    content: str
+    title: str | None = None
+    published_at: str | None = None
+
+
+def decode_body(body: bytes, charset: str | None = None) -> str:
+    """Decode a page body, or raise ``ExtractionError("bad_encoding")``.
+
+    Order: byte order mark, ``charset`` of the response, ``<meta charset>``, UTF-8, detection.
+    A declared encoding may leave at most one byte in a thousand undecodable; a detected one
+    must decode every byte.
+    """
+    for bom, name in _BOMS:
+        if body.startswith(bom):
+            text = _decode(body, name, tolerant=False)
+            if text is None:
+                raise ExtractionError("bad_encoding")
+            return text
+    meta = _META_CHARSET.search(body[:_META_SCAN])
+    declared = [charset, meta.group(1).decode("ascii") if meta else None, "utf-8"]
+    for codec in dict.fromkeys(_codec(label) for label in declared):
+        if codec is not None and (text := _decode(body, codec, tolerant=True)) is not None:
+            return text
+    best = from_bytes(body).best()
+    detected = _codec(best.encoding) if best is not None else None
+    if detected is not None and (text := _decode(body, detected, tolerant=False)) is not None:
+        return text
+    raise ExtractionError("bad_encoding")
+
+
+def extract_text(page: FetchedPage, *, format: str = "markdown") -> PageText:
+    """Extract the visible main text of a fetched page. Blocking: run it off the event loop."""
+    if format not in EXTRACT_FORMATS:
+        raise ValueError("format must be 'markdown' or 'text'")
+    html = decode_body(page.body, page.charset)
+    if page.media_type == "text/plain":
+        content = html.strip()
+        if not content:
+            raise ExtractionError("empty")
+        return PageText(content=content)
+    tree = _parse(html)
+    shown_instead = " ".join(_text_of(el) for el in tree.iter("noscript", "title"))
+    _drop_hidden(tree)
+    options = Extractor(
+        output_format="markdown" if format == "markdown" else "txt",
+        comments=False,
+        links=False,
+        images=False,
+        with_metadata=True,
+        url=page.final_url,
+    )
+    document = bare_extraction(tree, options=options, as_dict=False)
+    content, title, published = "", None, None
+    if isinstance(document, Document):
+        options.with_metadata = False  # the facts go to fields, not into a header in the text
+        content = determine_returnstring(document, options).strip()
+        title = document.title or None
+        published = document.date or None
+    if _is_interstitial(html, f"{content} {shown_instead}", content):
+        raise ExtractionError("interstitial")
+    if not content:
+        raise ExtractionError("empty")
+    return PageText(content=content, title=title, published_at=published)
+
+
+class TextExtractor:
+    """Runs :func:`extract_text` off the event loop, with a time limit and a parallel limit.
+
+    One instance belongs to one event loop (the one that first uses it).
+    """
+
+    def __init__(
+        self,
+        *,
+        timeout: float = DEFAULT_EXTRACT_TIMEOUT,
+        max_parallel: int = DEFAULT_MAX_PARALLEL,
+    ) -> None:
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        if max_parallel < 1:
+            raise ValueError("max_parallel must be at least 1")
+        self._timeout = timeout
+        self._slots = asyncio.Semaphore(max_parallel)
+
+    async def extract(self, page: FetchedPage, *, format: str = "markdown") -> PageText:
+        if format not in EXTRACT_FORMATS:
+            raise ValueError("format must be 'markdown' or 'text'")
+        try:
+            return await asyncio.wait_for(
+                self._run(extract_text, page, format=format), self._timeout
+            )
+        except ExtractionError:
+            raise
+        except asyncio.TimeoutError:
+            raise ExtractionError("extract_timeout") from None
+        except Exception:
+            # A parser bug on a hostile page must not escape as an unknown error.
+            raise ExtractionError("extract_error") from None
+
+    async def _run(self, func: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+        """Call ``func`` in a daemon thread; its slot is freed when the thread ends, not before."""
+        await self._slots.acquire()
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[_T] = loop.create_future()
+
+        def settle(result: Any, error: BaseException | None) -> None:
+            self._slots.release()
+            if future.done():  # the caller gave up waiting
+                return
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+        def work() -> None:
+            result: Any = None
+            error: BaseException | None = None
+            try:
+                result = func(*args, **kwargs)
+            except BaseException as exc:
+                error = exc
+            with contextlib.suppress(RuntimeError):  # the loop is closed; nobody is waiting
+                loop.call_soon_threadsafe(settle, result, error)
+
+        try:
+            threading.Thread(target=work, name="seekrelay-extract", daemon=True).start()
+        except BaseException:
+            self._slots.release()
+            raise
+        return await future
+
+
+def _codec(name: str | None) -> str | None:
+    """The Python codec for an encoding label, or ``None`` when it is unknown or refused."""
+    if not name:
+        return None
+    try:
+        info = codecs.lookup(name.strip())
+    except LookupError:
+        return None
+    if not getattr(info, "_is_text_encoding", True) or info.name in _REFUSED_ENCODINGS:
+        return None
+    return "cp1252" if info.name in _AS_WINDOWS_1252 else info.name
+
+
+def _decode(body: bytes, name: str, *, tolerant: bool) -> str | None:
+    try:
+        return body.decode(name)
+    except UnicodeDecodeError:
+        if not tolerant:
+            return None
+    except LookupError:
+        return None
+    text = body.decode(name, errors="replace")
+    return text if text.count("\ufffd") <= len(text) * _MAX_REPLACED else None
+
+
+def _parse(html: str) -> Any:
+    # lxml refuses a str that still declares its encoding; it is decoded already.
+    html = _XML_DECLARATION.sub("", html, count=1)
+    if not html.strip():
+        raise ExtractionError("empty")
+    parser = lxml.html.HTMLParser(remove_comments=True, remove_pis=True, no_network=True)
+    try:
+        return lxml.html.document_fromstring(html, parser=parser)
+    except (etree.ParserError, ValueError):
+        raise ExtractionError("empty") from None
+
+
+def _drop_hidden(tree: Any) -> None:
+    hidden = [el for el in tree.iter() if isinstance(el.tag, str) and _is_hidden(el)]
+    for el in hidden:
+        if el.getparent() is not None:
+            el.drop_tree()  # keeps the text that follows the element
+
+
+def _is_hidden(el: Any) -> bool:
+    tag = el.tag.lower()
+    if tag in _ALWAYS_HIDDEN:
+        return not (tag == "script" and (el.get("type") or "").strip().lower() in _KEPT_SCRIPTS)
+    if tag == "dialog" and el.get("open") is None:
+        return True
+    if el.get("hidden") is not None:
+        return True
+    if (el.get("aria-hidden") or "").strip().lower() == "true":
+        return True
+    style = el.get("style")
+    return bool(style) and _style_hides(style)
+
+
+def _style_hides(style: str) -> bool:
+    style = _CSS_ESCAPE.sub(_css_unescape, _CSS_COMMENT.sub("", style))
+    for declaration in style.split(";"):
+        prop, _, value = declaration.partition(":")
+        prop = prop.strip().lower()
+        value = value.lower().replace("!important", "").strip()
+        if (prop == "display" and value == "none") or (
+            prop == "visibility" and value in ("hidden", "collapse")
+        ):
+            return True
+    return False
+
+
+def _css_unescape(match: re.Match[str]) -> str:
+    if match.group(1):
+        code = int(match.group(1), 16)
+        return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "\ufffd"
+    return match.group(2)
+
+
+def _text_of(el: Any) -> str:
+    return " ".join(el.itertext())
+
+
+def _is_interstitial(html: str, shown: str, content: str) -> bool:
+    if len(content.split()) > INTERSTITIAL_MAX_WORDS:
+        return False
+    lowered = html.lower()
+    if any(marker in lowered for marker in _INTERSTITIAL_MARKUP):
+        return True
+    shown = " ".join(shown.lower().split())
+    return any(phrase in shown for phrase in _INTERSTITIAL_TEXT)

@@ -31,12 +31,19 @@ from ..errors import (
     ResponseFormatError,
     UnsupportedOperationError,
 )
-from ..models import ExtractResponse, SearchQuery, SearchResponse, is_http_url
+from ..models import (
+    ExtractResponse,
+    FailedExtraction,
+    SearchQuery,
+    SearchResponse,
+    is_http_url,
+)
 
 __all__ = [
     "DEFAULT_MAX_CONCURRENCY",
     "DEFAULT_TIMEOUT",
     "DEFAULT_USER_AGENT",
+    "EXTRACT_FORMATS",
     "MAX_RESPONSE_BYTES",
     "ProviderUsage",
     "SearchProvider",
@@ -50,6 +57,7 @@ logger = logging.getLogger("seekrelay")
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_MAX_CONCURRENCY = 8
 DEFAULT_USER_AGENT = f"seekrelay/{__version__}"
+EXTRACT_FORMATS: tuple[str, ...] = ("markdown", "text")
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # after decompression: 145 KB of gzip can unpack to 481 MB
 
 _ERROR_KEYS = ("error", "detail", "message", "msg", "description")
@@ -178,6 +186,7 @@ class SearchProvider(ABC):
     """
 
     name: ClassVar[str] = "base"
+    supports_search: ClassVar[bool] = True
     supports_extract: ClassVar[bool] = False
 
     def __init__(
@@ -203,8 +212,13 @@ class SearchProvider(ABC):
     async def search(self, query: SearchQuery) -> SearchResponse:
         """Run a search and return normalised results."""
 
-    async def extract(self, urls: Sequence[str], *, advanced: bool = False) -> ExtractResponse:
-        """Fetch clean page content. Not every provider supports it."""
+    async def extract(
+        self, urls: Sequence[str], *, advanced: bool = False, format: str = "markdown"
+    ) -> ExtractResponse:
+        """Fetch clean page content. Not every provider supports it.
+
+        ``format`` is one of :data:`EXTRACT_FORMATS`.
+        """
         raise UnsupportedOperationError(self.name, "extract is not supported by this provider")
 
     def search_credits(self, query: SearchQuery) -> float:
@@ -218,6 +232,13 @@ class SearchProvider(ABC):
     def extract_credits(self, response: ExtractResponse, *, advanced: bool = False) -> float:
         """What one successful ``extract`` call cost, in the provider's own units."""
         return 1.0
+
+    def forwards(self, failure: FailedExtraction) -> bool:
+        """True when the next provider that can extract may try a URL this one failed on.
+
+        ``False`` by default: a URL another provider refused stays where it is.
+        """
+        return False
 
     async def fetch_usage(self) -> ProviderUsage | None:
         """Ask the provider how much of its key's period is used. ``None``: it cannot say."""
