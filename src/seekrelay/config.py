@@ -4,7 +4,13 @@ Variables (all optional except at least one provider's credentials):
 
 =============================== ===================================================
 ``SEEKRELAY_PROVIDERS``         Priority order, comma-separated.
-                                Default ``tavily,brave,exa,searxng``.
+                                Default ``local,tavily,brave,exa,searxng``.
+``local``                       Extracts pages itself, no key: enabled when
+                                ``seekrelay[extract]`` is installed. It cannot search.
+``SEEKRELAY_FETCH_MAX_MB``      ``local``: largest page in MiB after unpacking (more than
+                                ``0``). Default ``4``.
+``SEEKRELAY_FETCH_PORTS``       ``local``: ports it may connect to, comma-separated.
+                                Default ``80,443``.
 ``TAVILY_API_KEY``              Enables Tavily.
 ``TAVILY_INCLUDE_ANSWER``       ``true`` to request Tavily's short answer.
 ``BRAVE_API_KEY``               Enables Brave (``BRAVE_SEARCH_API_KEY`` also works).
@@ -57,11 +63,13 @@ from typing import Any
 from .errors import ConfigurationError, NoProviderConfiguredError
 from .pii import PIIGuard
 from .providers import (
+    EXTRACT_EXTRA_HINT,
     BraveProvider,
     ExaProvider,
     SearchProvider,
     SearXNGProvider,
     TavilyProvider,
+    load_local_provider,
 )
 from .quota import MAX_QUOTA
 from .relay import RetryPolicy, SeekRelay
@@ -76,7 +84,7 @@ __all__ = [
 
 logger = logging.getLogger("seekrelay")
 
-DEFAULT_PROVIDER_ORDER = ("tavily", "brave", "exa", "searxng")
+DEFAULT_PROVIDER_ORDER = ("local", "tavily", "brave", "exa", "searxng")
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -87,6 +95,8 @@ _CREDENTIALS: dict[str, tuple[str, ...]] = {
     "exa": ("EXA_API_KEY",),
     "searxng": ("SEARXNG_BASE_URL",),
 }
+_PORT_RE = re.compile(r"[0-9]{1,5}")
+DEFAULT_LOCAL_PARALLEL = 8  # downloads at once when SEEKRELAY_MAX_CONCURRENCY is 0 (no cap)
 _SKIPPED_LOG_ATTR = "seekrelay_skipped"
 """Set on the log record of a skipped provider, so that ``seekrelay providers`` can leave it out
 (it prints the same as a ``skipped:`` line)."""
@@ -214,9 +224,11 @@ def build_providers_from_env(
         "max_concurrency": _number(env, "SEEKRELAY_MAX_CONCURRENCY", 8, int) or None,
     }
 
+    # Settings first: a bad value must fail before any provider opens a connection pool.
+    fetch = _fetch_settings(env, common) if "local" in names else {}
     providers: list[SearchProvider] = []
     try:
-        _build_into(providers, env, names, common)
+        _build_into(providers, env, names, common, fetch)
     except BaseException:
         _discard(providers)  # the ones built before the failing setting
         raise
@@ -246,12 +258,46 @@ def _provider_names(env: Mapping[str, str], order: list[str] | None) -> tuple[li
 
 
 def _skipped(env: Mapping[str, str], names: list[str]) -> list[tuple[str, str]]:
-    """Providers among ``names`` without credentials, with the variable each one needs."""
-    return [
-        (name, " or ".join(_CREDENTIALS[name]) + " is not set")
-        for name in dict.fromkeys(names)
-        if name in _CREDENTIALS and _get(env, *_CREDENTIALS[name]) is None
-    ]
+    """Providers among ``names`` that cannot be built, with what each one needs."""
+    skipped = []
+    for name in dict.fromkeys(names):
+        if name == "local":
+            if not _extract_extra_installed():
+                skipped.append((name, "the extract extra is not installed"))
+        elif name in _CREDENTIALS and _get(env, *_CREDENTIALS[name]) is None:
+            skipped.append((name, " or ".join(_CREDENTIALS[name]) + " is not set"))
+    return skipped
+
+
+def _extract_extra_installed() -> bool:
+    try:
+        load_local_provider()
+    except ImportError as exc:
+        if str(exc) != EXTRACT_EXTRA_HINT:
+            raise  # a broken install of the extra, not a missing one: say so
+        return False
+    return True
+
+
+def _fetch_settings(env: Mapping[str, str], common: Mapping[str, Any]) -> dict[str, Any]:
+    """Settings of provider ``local``; the names of bad variables, never their values."""
+    max_mb = _number(env, "SEEKRELAY_FETCH_MAX_MB", 4.0)
+    if max_mb == 0:
+        raise ConfigurationError("SEEKRELAY_FETCH_MAX_MB must be more than 0")
+    ports: list[int] = []
+    for item in parse_csv(env.get("SEEKRELAY_FETCH_PORTS")) or ["80", "443"]:
+        port = int(item) if _PORT_RE.fullmatch(item) else 0
+        if not 1 <= port <= 65535:
+            raise ConfigurationError(
+                "SEEKRELAY_FETCH_PORTS must be port numbers from 1 to 65535, comma-separated"
+            )
+        ports.append(port)
+    return {
+        "max_bytes": max(1, int(max_mb * 1024 * 1024)),
+        "ports": tuple(dict.fromkeys(ports)),
+        "fetch_timeout": common["timeout"],
+        "max_parallel": common["max_concurrency"] or DEFAULT_LOCAL_PARALLEL,
+    }
 
 
 def _skipped_providers(
@@ -272,9 +318,14 @@ def _build_into(
     env: Mapping[str, str],
     names: list[str],
     common: dict[str, Any],
+    fetch: dict[str, Any],
 ) -> None:
     for name in dict.fromkeys(names):
-        if name == "tavily":
+        if name == "local":
+            if _extract_extra_installed():
+                providers.append(load_local_provider()(**fetch))
+                continue
+        elif name == "tavily":
             key = _get(env, "TAVILY_API_KEY")
             if key:
                 providers.append(

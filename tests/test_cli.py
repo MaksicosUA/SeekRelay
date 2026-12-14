@@ -118,6 +118,7 @@ def test_providers_listing(
     assert capsys.readouterr().out.splitlines() == [
         "1. tavily",
         "2. searxng",
+        "skipped: local (the extract extra is not installed)",
         "skipped: brave (BRAVE_API_KEY or BRAVE_SEARCH_API_KEY is not set)",
         "skipped: exa (EXA_API_KEY is not set)",
     ]
@@ -779,7 +780,7 @@ def test_stdout_that_cannot_be_reconfigured_is_fine(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-x")
     monkeypatch.setattr(sys, "stdout", stream)
     assert main(["providers"]) == EXIT_OK
-    assert stream.getvalue().startswith("1. tavily\nskipped: brave (")
+    assert stream.getvalue().startswith("1. tavily\nskipped: local (")
 
 
 def test_stdout_is_set_up_before_the_arguments_are_parsed(

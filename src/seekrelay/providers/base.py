@@ -180,6 +180,7 @@ class SearchProvider(ABC):
     """
 
     name: ClassVar[str] = "base"
+    supports_search: ClassVar[bool] = True
     supports_extract: ClassVar[bool] = False
 
     def __init__(

@@ -57,6 +57,7 @@ class LocalProvider(SearchProvider):
     """
 
     name = "local"
+    supports_search = False
     supports_extract = True
 
     def __init__(

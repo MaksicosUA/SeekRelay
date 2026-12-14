@@ -73,7 +73,7 @@ from .models import (
     validate_public_url,
 )
 from .pii import PIIGuard
-from .providers.base import CALL_DEADLINE, ProviderUsage, SearchProvider
+from .providers.base import CALL_DEADLINE, EXTRACT_FORMATS, ProviderUsage, SearchProvider
 from .quota import QuotaBook
 from .store import DiskStore
 
@@ -480,6 +480,7 @@ class SeekRelay:
                 a secret.
             LimitExceededError: ``max_requests_per_minute`` is used up.
             InvalidRequestError: a provider rejected the request (no fallback by default).
+            ConfigurationError: no configured provider can search (``local`` only extracts).
             AllProvidersFailedError: every provider failed or was in cooldown.
         """
         self._ensure_open()
@@ -527,11 +528,18 @@ class SeekRelay:
                 )
                 return hit
 
+        capable = [p for p in self._providers if p.supports_search]
+        if not capable:
+            raise ConfigurationError(
+                "None of the configured providers supports search "
+                f"(configured: {', '.join(self.provider_names)})"
+            )
+
         self._take_rate_limit("search")
         attempts: list[ProviderAttempt] = []
         empty_response: SearchResponse | None = None
         deadline = self._deadline(budget)
-        for provider in self._providers:
+        for provider in capable:
             await self._refresh_quota(provider, deadline)
             if self._skip(provider, "search", deadline, budget, attempts):
                 continue
@@ -596,23 +604,27 @@ class SeekRelay:
         urls: str | Sequence[str],
         *,
         advanced: bool = False,
+        format: str = "markdown",
         time_budget: float | _Unset | None = _UNSET,
     ) -> ExtractResponse:
-        """Fetch clean page content (Markdown) for one or more URLs.
+        """Fetch the clean text of one or more pages, as Markdown or (``format="text"``) plain text.
 
-        Only providers with ``supports_extract`` take part (so far only Tavily).
+        Only providers with ``supports_extract`` take part (``local`` and Tavily).
         ``time_budget`` works as in :meth:`search`.
 
         Raises:
             ValueError: a URL is not an absolute public http(s) URL or is longer than
-                :data:`~seekrelay.models.MAX_URL_LENGTH`, or there are more than
-                :data:`~seekrelay.models.MAX_EXTRACT_URLS` URLs.
+                :data:`~seekrelay.models.MAX_URL_LENGTH`, there are more than
+                :data:`~seekrelay.models.MAX_EXTRACT_URLS` URLs, or ``format`` is neither
+                ``"markdown"`` nor ``"text"``.
             QueryRejectedError: a URL contains personal data or a secret.
             LimitExceededError: ``max_requests_per_minute`` is used up.
             ConfigurationError: no configured provider supports extraction.
             AllProvidersFailedError: every capable provider failed.
         """
         self._ensure_open()
+        if format not in EXTRACT_FORMATS:
+            raise ValueError("format must be 'markdown' or 'text'")
         budget = self._resolve_budget(time_budget)
         url_list = [urls] if isinstance(urls, str) else list(urls)
         cleaned = list(dict.fromkeys(validate_public_url(u) for u in url_list))
@@ -647,7 +659,7 @@ class SeekRelay:
             response = await self._call_provider(
                 provider,
                 "extract",
-                functools.partial(provider.extract, cleaned, advanced=advanced),
+                functools.partial(provider.extract, cleaned, advanced=advanced, format=format),
                 deadline,
                 budget,
                 attempts,
@@ -1165,10 +1177,13 @@ class SeekRelay:
         urls: str | Sequence[str],
         *,
         advanced: bool = False,
+        format: str = "markdown",
         time_budget: float | _Unset | None = _UNSET,
     ) -> ExtractResponse:
         """Blocking version of :meth:`extract`."""
-        return self._run_sync(self.extract(urls, advanced=advanced, time_budget=time_budget))
+        return self._run_sync(
+            self.extract(urls, advanced=advanced, format=format, time_budget=time_budget)
+        )
 
     def _run_sync(self, coro: Coroutine[Any, Any, T]) -> T:
         try:
