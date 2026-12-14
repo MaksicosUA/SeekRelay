@@ -70,7 +70,14 @@ _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 
 
 class BlockedAddressError(Exception):
-    """The URL leads to an address or port that SeekRelay does not connect to."""
+    """The URL leads to an address or port that SeekRelay does not connect to.
+
+    ``reason`` is ``"blocked_address"`` or ``"blocked_port"``; the message names neither.
+    """
+
+    def __init__(self, message: str, reason: str = "blocked_address") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def is_public_address(address: IPAddress) -> bool:
@@ -129,7 +136,7 @@ class GuardedBackend(httpcore.AsyncNetworkBackend):
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
         if port not in self._ports:
-            raise BlockedAddressError("the port is not allowed")
+            raise BlockedAddressError("the port is not allowed", "blocked_port")
         try:
             addresses = await asyncio.wait_for(self._resolve(host, port), timeout)
         except asyncio.TimeoutError:
