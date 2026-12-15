@@ -14,6 +14,8 @@ Variables (all optional except at least one provider's credentials):
 ``SEEKRELAY_FETCH_RETRY_429``   ``local``: longest ``Retry-After`` in seconds (at most
                                 ``60``) waited out for one more try after a 429 answer;
                                 ``0`` turns it off. Default ``5``.
+``SEEKRELAY_RESPECT_ROBOTS``    ``local``: obey each site's robots.txt (RFC 9309); ``false``
+                                skips it. Default ``true``.
 ``SEEKRELAY_EXTRACT_FALLBACK``  ``local``: failure codes for which a URL goes on to the next
                                 provider that can extract, comma-separated; ``default``
                                 adds the default list, ``none`` turns it off. Default:
@@ -315,6 +317,7 @@ def _fetch_settings(env: Mapping[str, str], common: Mapping[str, Any]) -> dict[s
         "fetch_timeout": common["timeout"],
         "max_parallel": common["max_concurrency"] or DEFAULT_LOCAL_PARALLEL,
         "retry_429_wait": float(retry_429),
+        "respect_robots": _bool(env, "SEEKRELAY_RESPECT_ROBOTS", True),
         "fallback_on": _fallback_reasons(env),
     }
 

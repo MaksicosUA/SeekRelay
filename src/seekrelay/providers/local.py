@@ -6,6 +6,10 @@ checked hop by hop; size and time limits) and turned into its visible main text 
 :class:`~seekrelay._extract.TextExtractor`. A URL that fails is listed in ``failed`` with a
 short reason code; the call itself fails only on a bad request.
 
+The site's robots.txt is obeyed unless ``respect_robots=False`` (see :mod:`seekrelay._robots`):
+every hop of a download is checked against the robots.txt of its own site, and a refused URL
+fails with ``robots_disallowed`` or ``robots_unreachable``, which never go to another provider.
+
 A 429 answer with a short ``Retry-After`` gets one more try here. Failed URLs whose reason is in
 ``fallback_on`` go on to the next provider that can extract (see :mod:`seekrelay._fallback`).
 """
@@ -20,6 +24,7 @@ from datetime import datetime, timezone
 from .._extract import DEFAULT_EXTRACT_TIMEOUT, ExtractionError, TextExtractor
 from .._fallback import DEFAULT_FALLBACK_REASONS, check_fallback_reasons, may_forward
 from .._netguard import DEFAULT_PORTS
+from .._robots import RobotsChecker
 from .._webfetch import (
     DEFAULT_FETCH_TIMEOUT,
     DEFAULT_MAX_BYTES,
@@ -66,9 +71,12 @@ class LocalProvider(SearchProvider):
         fallback_on: Failure codes for which a URL goes on to the next provider that can
             extract; ``None`` means :data:`~seekrelay._fallback.DEFAULT_FALLBACK_REASONS`, an
             empty collection turns it off. ``blocked_*`` and ``robots_*`` raise ``ValueError``.
+        respect_robots: Obey the robots.txt of every site a download touches; ``False``
+            skips it.
         retry_429_wait: The longest ``Retry-After`` (seconds) of a 429 answer that is waited
             out for one more try here; ``0`` turns the retry off.
-        fetcher, extractor: Injection points for tests.
+        fetcher, extractor, robots: Injection points for tests. Without ``robots`` a
+            :class:`~seekrelay._robots.RobotsChecker` over the fetcher is made.
         clock: Returns the timestamp written into ``fetched_at``.
         sleep: Waits before the retry after a 429; an injection point for tests.
     """
@@ -87,8 +95,10 @@ class LocalProvider(SearchProvider):
         max_parallel: int = DEFAULT_MAX_PARALLEL_FETCHES,
         fallback_on: Collection[str] | None = None,
         retry_429_wait: float = DEFAULT_RETRY_429_WAIT,
+        respect_robots: bool = True,
         fetcher: PageFetcher | None = None,
         extractor: TextExtractor | None = None,
+        robots: RobotsChecker | None = None,
         clock: Callable[[], datetime] = _utc_now,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
@@ -116,6 +126,9 @@ class LocalProvider(SearchProvider):
             max_connections=max_parallel,
         )
         self._extractor = extractor or TextExtractor(timeout=extract_timeout)
+        self._robots: RobotsChecker | None = None
+        if respect_robots:
+            self._robots = robots or RobotsChecker(self._fetcher)
         self._fetch_slots = asyncio.Semaphore(max_parallel)
         self._clock = clock
 
@@ -127,6 +140,11 @@ class LocalProvider(SearchProvider):
     def extract_credits(self, response: ExtractResponse, *, advanced: bool = False) -> float:
         """Pages fetched here cost nothing."""
         return 0.0
+
+    @property
+    def respect_robots(self) -> bool:
+        """Whether the robots.txt of every site a download touches is obeyed."""
+        return self._robots is not None
 
     @property
     def fallback_on(self) -> frozenset[str]:
@@ -211,18 +229,20 @@ class LocalProvider(SearchProvider):
     async def _download(self, url: str) -> FetchedPage:
         """Download ``url``; after a 429 with a short ``Retry-After``, wait and try once more.
 
-        The download slot is given back while waiting.
+        The download slot is given back while waiting. With robots.txt on, every hop is
+        checked against its site's robots.txt before it is requested.
         """
+        check = self._robots.check if self._robots is not None else None
         async with self._fetch_slots:
             try:
-                return await self._fetcher.fetch(url)
+                return await self._fetcher.fetch(url, check=check)
             except FetchError as exc:
                 wait = self._wait_before_retry(exc)
                 if wait is None:
                     raise
         await self._sleep(wait)
         async with self._fetch_slots:
-            return await self._fetcher.fetch(url)
+            return await self._fetcher.fetch(url, check=check)
 
     def _wait_before_retry(self, exc: FetchError) -> float | None:
         """Seconds to wait before one more try, or ``None`` when it is not worth it."""
