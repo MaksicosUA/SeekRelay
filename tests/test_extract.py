@@ -69,7 +69,7 @@ def test_decode_reads_http_equiv_content_type() -> None:
 
 
 def test_decode_byte_order_mark_wins_over_the_header() -> None:
-    body = "﻿<p>Привет</p>".encode("utf-16-le")
+    body = "\ufeff<p>Привет</p>".encode("utf-16-le")
     assert decode_body(b"\xff\xfe" + body[2:], "iso-8859-1") == "<p>Привет</p>"
 
 
@@ -358,3 +358,50 @@ def test_extractor_settings_are_checked() -> None:
         TextExtractor(timeout=0)
     with pytest.raises(ValueError):
         TextExtractor(max_parallel=0)
+
+
+# --- signals in <meta> ------------------------------------------------------------------------
+
+
+def test_meta_signals_are_taken_as_written() -> None:
+    head = (
+        "<title>Rivers</title>"
+        '<meta name="Robots" content="noindex, NOFOLLOW">'
+        '<meta name="robots" content="noai">'
+        '<meta name="seekrelay" content="nosnippet">'
+        '<meta name="tdm-reservation" content="1">'
+        '<meta name="tdm-policy" content="https://a.example/policy.json">'
+        '<meta name="description" content="not a signal">'
+        '<meta name="googlebot" content="noindex">'
+        '<meta name="robots">'  # no content: nothing to report
+    )
+    text = extract_text(page(article("", head)))
+    assert text.meta == (
+        ("robots", "noindex, NOFOLLOW, noai"),
+        ("seekrelay", "nosnippet"),
+        ("tdm-reservation", "1"),
+        ("tdm-policy", "https://a.example/policy.json"),
+    )
+
+
+def test_meta_in_noscript_or_template_does_not_count() -> None:
+    inner = (
+        '<noscript><meta name="robots" content="noindex"></noscript>'
+        '<template><meta name="tdm-reservation" content="1"></template>'
+    )
+    assert extract_text(page(article(inner))).meta == ()
+
+
+def test_meta_values_are_one_line_and_bounded() -> None:
+    hostile = "a\u202e\nb\x00c" + "x" * 5000
+    head = "".join(f'<meta name="robots" content="{hostile}">' for _ in range(100))
+    (only,) = extract_text(page(article("", head))).meta
+    name, value = only
+    assert name == "robots"
+    assert value.startswith("a b")  # bidi control and newline gone; the parser replaces NUL
+    assert not {"\n", "\x00", "\u202e"} & set(value)
+    assert len(value) == _extract.MAX_SIGNAL_CHARS
+
+
+def test_plain_text_has_no_meta() -> None:
+    assert extract_text(page("just text", media_type="text/plain")).meta == ()

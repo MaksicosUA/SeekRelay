@@ -42,12 +42,15 @@ with warnings.catch_warnings():
     from trafilatura.metadata import Document
     from trafilatura.settings import Extractor
 
+from ._text import one_line
 from ._webfetch import FetchedPage
 from .providers.base import EXTRACT_FORMATS
 
 __all__ = [
     "DEFAULT_EXTRACT_TIMEOUT",
     "DEFAULT_MAX_PARALLEL",
+    "MAX_SIGNAL_CHARS",
+    "SIGNAL_META",
     "ExtractionError",
     "PageText",
     "TextExtractor",
@@ -58,6 +61,11 @@ __all__ = [
 DEFAULT_EXTRACT_TIMEOUT = 10.0  # seconds per page, waiting for a free slot included
 DEFAULT_MAX_PARALLEL = 4
 INTERSTITIAL_MAX_WORDS = 200
+SIGNAL_META = ("robots", "seekrelay", "tdm-reservation", "tdm-policy")
+"""``<meta name=...>`` whose ``content`` goes into a page's signals: what the page says about
+crawlers (``robots``, our own token) and text and data mining (TDMRep)."""
+MAX_SIGNAL_CHARS = 1024  # one signal's value is cut to this length
+_MAX_SIGNAL_TAGS = 16  # tags of one name read at most
 
 _T = TypeVar("_T")
 
@@ -125,6 +133,8 @@ class PageText:
     content: str
     title: str | None = None
     published_at: str | None = None
+    meta: tuple[tuple[str, str], ...] = ()
+    """``<meta>`` values a page states about its use, as written: see :data:`SIGNAL_META`."""
 
 
 def decode_body(body: bytes, charset: str | None = None) -> str:
@@ -165,6 +175,7 @@ def extract_text(page: FetchedPage, *, format: str = "markdown") -> PageText:
     tree = _parse(html)
     shown_instead = " ".join(_text_of(el) for el in tree.iter("noscript", "title"))
     _drop_hidden(tree)
+    meta = _meta_signals(tree)
     options = Extractor(
         output_format="markdown" if format == "markdown" else "txt",
         comments=False,
@@ -184,7 +195,7 @@ def extract_text(page: FetchedPage, *, format: str = "markdown") -> PageText:
         raise ExtractionError("interstitial")
     if not content:
         raise ExtractionError("empty")
-    return PageText(content=content, title=title, published_at=published)
+    return PageText(content=content, title=title, published_at=published, meta=meta)
 
 
 class TextExtractor:
@@ -330,6 +341,25 @@ def _css_unescape(match: re.Match[str]) -> str:
         code = int(match.group(1), 16)
         return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "\ufffd"
     return match.group(2)
+
+
+def _meta_signals(tree: Any) -> tuple[tuple[str, str], ...]:
+    """``content`` of the ``<meta>`` tags named in :data:`SIGNAL_META`, joined per name.
+
+    Read after hidden parts are dropped, so a tag inside ``<noscript>`` or ``<template>`` does
+    not count. Values are taken as written, on one line, and cut to a fixed length.
+    """
+    found: dict[str, list[str]] = {}
+    for el in tree.iter("meta"):
+        name = (el.get("name") or "").strip().lower()
+        content = el.get("content")
+        if name in SIGNAL_META and content is not None:
+            values = found.setdefault(name, [])
+            if len(values) < _MAX_SIGNAL_TAGS:
+                values.append(one_line(content))
+    return tuple(
+        (name, ", ".join(found[name])[:MAX_SIGNAL_CHARS]) for name in SIGNAL_META if name in found
+    )
 
 
 def _text_of(el: Any) -> str:

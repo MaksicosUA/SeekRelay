@@ -747,6 +747,8 @@ class ExtractedPage:
     published_at: str | None = None
     fetched_at: str | None = None
     truncated: bool = False
+    signals: tuple[tuple[str, str], ...] = ()
+    """What the site says about the use of the page, as stated (provider ``local``)."""
 
     @property
     def content_sha256(self) -> str:
@@ -768,6 +770,7 @@ class ExtractedPage:
             "fetched_at": self.fetched_at,
             "truncated": self.truncated,
             "content_sha256": self.content_sha256,
+            "signals": dict(self.signals),
         }
 
 

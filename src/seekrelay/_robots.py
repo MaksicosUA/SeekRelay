@@ -23,7 +23,8 @@
   of origins and a limited total size. Concurrent pages of one site share one download.
 
 Refusals raise :class:`~seekrelay._webfetch.FetchError` with ``robots_disallowed`` or
-``robots_unreachable``; messages carry no URL, host or address.
+``robots_unreachable``; messages carry no URL, host or address. A URL that may be fetched gets
+``"allowed"`` (the site has a robots.txt) or ``"no_file"`` (it answered 4xx).
 """
 
 from __future__ import annotations
@@ -42,7 +43,9 @@ from ._webfetch import FetchError, PageFetcher
 
 __all__ = [
     "DEFAULT_ROBOTS_TTL",
+    "NO_FILE",
     "PRODUCT_TOKEN",
+    "ROBOTS_ALLOWED",
     "ROBOTS_MAX_BYTES",
     "RobotsChecker",
     "RobotsRules",
@@ -50,6 +53,8 @@ __all__ = [
 ]
 
 PRODUCT_TOKEN = "seekrelay"
+ROBOTS_ALLOWED = "allowed"  # the site has a robots.txt and it allows the URL
+NO_FILE = "no_file"  # robots.txt answered 4xx: there is none
 ROBOTS_MAX_BYTES = 500 * 1024
 DEFAULT_ROBOTS_TTL = 3600.0  # seconds an answer about a site is kept
 UNREACHABLE_TTL = 60.0  # seconds a refusal (unreachable, blocked) is kept
@@ -123,7 +128,7 @@ def parse_robots(text: str, token: str = PRODUCT_TOKEN) -> RobotsRules:
             anyone_found = True
             anyone.extend(rules)
 
-    for raw in text.removeprefix("﻿").splitlines():
+    for raw in text.removeprefix("\ufeff").splitlines():
         line = raw.split("#", 1)[0]
         key, colon, value = line.partition(":")
         if not colon:
@@ -201,6 +206,7 @@ class _Answer:
     rules: RobotsRules | None  # None with an error
     error: str | None
     expires: float
+    found: bool = True  # False: robots.txt answered 4xx
 
     @property
     def size(self) -> int:
@@ -251,8 +257,8 @@ class RobotsChecker:
         self._bytes = 0
         self._loading: dict[str, asyncio.Future[_Answer]] = {}
 
-    async def check(self, url: str) -> None:
-        """Return if ``url`` may be fetched; raise :class:`FetchError` if not."""
+    async def check(self, url: str) -> str:
+        """``"allowed"`` or ``"no_file"`` if ``url`` may be fetched; else :class:`FetchError`."""
         try:
             target = httpx.URL(url)
         except (httpx.InvalidURL, TypeError):
@@ -264,9 +270,10 @@ class RobotsChecker:
         answer = await self._answer(site)
         if answer.error is not None:
             raise FetchError(answer.error)
+        status = ROBOTS_ALLOWED if answer.found else NO_FILE
         rules = answer.rules
         if rules is None or not len(rules):
-            return
+            return status
         path = target.raw_path.decode("ascii")
         if len(rules) > _THREAD_RULES:
             allowed = await asyncio.to_thread(rules.allows, path)
@@ -274,6 +281,7 @@ class RobotsChecker:
             allowed = rules.allows(path)
         if not allowed:
             raise FetchError("robots_disallowed")
+        return status
 
     def clear(self) -> None:
         """Forget every kept answer."""
@@ -319,7 +327,8 @@ class RobotsChecker:
         client_error = exc.reason.startswith("http_") and status is not None and 400 <= status < 500
         if client_error and status != 429:
             # 4xx: there is no robots.txt, everything is allowed. 429 is "try later", not "none".
-            return _Answer(rules=RobotsRules(), error=None, expires=self._clock() + self._ttl)
+            expires = self._clock() + self._ttl
+            return _Answer(rules=RobotsRules(), error=None, expires=expires, found=False)
         error = exc.reason if exc.reason.startswith("blocked_") else "robots_unreachable"
         return _Answer(rules=None, error=error, expires=self._clock() + self._unreachable_ttl)
 

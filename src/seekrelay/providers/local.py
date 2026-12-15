@@ -21,10 +21,17 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import datetime, timezone
 
-from .._extract import DEFAULT_EXTRACT_TIMEOUT, ExtractionError, TextExtractor
+from .._extract import (
+    DEFAULT_EXTRACT_TIMEOUT,
+    MAX_SIGNAL_CHARS,
+    ExtractionError,
+    PageText,
+    TextExtractor,
+)
 from .._fallback import DEFAULT_FALLBACK_REASONS, check_fallback_reasons, may_forward
 from .._netguard import DEFAULT_PORTS
 from .._robots import RobotsChecker
+from .._text import one_line
 from .._webfetch import (
     DEFAULT_FETCH_TIMEOUT,
     DEFAULT_MAX_BYTES,
@@ -49,6 +56,9 @@ __all__ = ["DEFAULT_MAX_PARALLEL_FETCHES", "DEFAULT_RETRY_429_WAIT", "LocalProvi
 DEFAULT_MAX_PARALLEL_FETCHES = 8
 DEFAULT_RETRY_429_WAIT = 5.0  # seconds: the longest Retry-After worth one more try here
 _BUDGET_MARGIN = 0.05  # seconds: return finished pages before the relay cancels the call
+SIGNAL_HEADERS = ("x-robots-tag", "tdm-reservation", "tdm-policy")
+"""Response headers whose values go into a page's signals, as sent."""
+ROBOTS_NOT_CHECKED = "not_checked"  # signal robots.txt with respect_robots=False
 
 
 def _utc_now() -> datetime:
@@ -211,7 +221,7 @@ class LocalProvider(SearchProvider):
 
     async def _one(self, url: str, format: str) -> ExtractedPage | FailedExtraction:
         try:
-            fetched = await self._download(url)
+            fetched, robots = await self._download(url)
             fetched_at = self._clock().isoformat(timespec="seconds")
             text = await self._extractor.extract(fetched, format=format)
         except (FetchError, ExtractionError) as exc:
@@ -224,25 +234,36 @@ class LocalProvider(SearchProvider):
             title=text.title,
             published_at=text.published_at,
             fetched_at=fetched_at,
+            signals=_signals(fetched, text, robots),
         )
 
-    async def _download(self, url: str) -> FetchedPage:
+    async def _download(self, url: str) -> tuple[FetchedPage, str | None]:
         """Download ``url``; after a 429 with a short ``Retry-After``, wait and try once more.
 
         The download slot is given back while waiting. With robots.txt on, every hop is
-        checked against its site's robots.txt before it is requested.
+        checked against its site's robots.txt before it is requested. Also returns what the
+        robots.txt of the last hop said (``None`` if nothing was checked).
         """
-        check = self._robots.check if self._robots is not None else None
+        if self._robots is None:
+            check = None
+            said = [ROBOTS_NOT_CHECKED]
+        else:
+            robots = self._robots
+            said = []
+
+            async def check(hop: str) -> None:
+                said.append(await robots.check(hop))
+
         async with self._fetch_slots:
             try:
-                return await self._fetcher.fetch(url, check=check)
+                return await self._fetcher.fetch(url, check=check), (said[-1] if said else None)
             except FetchError as exc:
                 wait = self._wait_before_retry(exc)
                 if wait is None:
                     raise
         await self._sleep(wait)
         async with self._fetch_slots:
-            return await self._fetcher.fetch(url, check=check)
+            return await self._fetcher.fetch(url, check=check), (said[-1] if said else None)
 
     def _wait_before_retry(self, exc: FetchError) -> float | None:
         """Seconds to wait before one more try, or ``None`` when it is not worth it."""
@@ -255,3 +276,23 @@ class LocalProvider(SearchProvider):
         if time_left is not None and wait >= time_left - _BUDGET_MARGIN:
             return None  # the call ends before the wait does
         return wait
+
+
+def _signals(
+    fetched: FetchedPage, text: PageText, robots: str | None
+) -> tuple[tuple[str, str], ...]:
+    """What the site says about the use of the page, as stated, never interpreted.
+
+    ``robots.txt`` (``allowed``, ``no_file`` or ``not_checked``), the headers in
+    :data:`SIGNAL_HEADERS` (``header:<name>``, repeats joined by ``", "``) and the ``<meta>``
+    tags the extractor found (``meta:<name>``). Values are on one line and cut to a fixed length.
+    """
+    signals: list[tuple[str, str]] = []
+    if robots is not None:
+        signals.append(("robots.txt", robots))
+    for name in SIGNAL_HEADERS:
+        values = [one_line(value) for key, value in fetched.headers if key == name]
+        if values:
+            signals.append((f"header:{name}", ", ".join(values)[:MAX_SIGNAL_CHARS]))
+    signals.extend((f"meta:{name}", value) for name, value in text.meta)
+    return tuple(signals)

@@ -222,7 +222,7 @@ def test_other_tokens_are_not_ours(agent: str) -> None:
 
 def test_lines_the_rfc_ignores() -> None:
     text = (
-        "﻿Disallow: /before-any-agent\n"
+        "\ufeffDisallow: /before-any-agent\n"
         "# comment\r\n"
         "User-agent: *   # trailing comment\r\n"
         "Sitemap: https://a.example/s.xml\r\n"
@@ -275,7 +275,7 @@ async def test_a_disallowed_url_is_refused_before_the_page_is_asked_for() -> Non
     web = Sites({(A, "/robots.txt"): robots("User-agent: *\nDisallow: /private\n")})
     fetcher, checker = make(web)
     assert await refused(checker, "https://a.example/private/x?token=1") == "robots_disallowed"
-    await checker.check("https://a.example/public")
+    assert await checker.check("https://a.example/public") == "allowed"
     await fetcher.aclose()
     assert web.requests == [(A, "/robots.txt")]
 
@@ -284,7 +284,7 @@ async def test_a_disallowed_url_is_refused_before_the_page_is_asked_for() -> Non
 async def test_a_4xx_answer_means_no_robots_txt(status: int) -> None:
     web = Sites({(A, "/robots.txt"): http(status)})
     fetcher, checker = make(web)
-    await checker.check("https://a.example/anything")
+    assert await checker.check("https://a.example/anything") == "no_file"
     await fetcher.aclose()
 
 
@@ -555,3 +555,68 @@ def test_checker_arguments_are_checked() -> None:
     for build in bad:
         with pytest.raises(ValueError):
             build()
+
+
+# --- signals of a page ----------------------------------------------------------------------------
+
+
+async def test_a_page_carries_what_the_site_says_about_its_use() -> None:
+    pytest.importorskip("trafilatura")
+    from seekrelay.providers.local import LocalProvider
+
+    words = "Rivers carry sediment from the mountains to the plains every spring. " * 8
+    body = (
+        '<html><head><title>R</title><meta name="robots" content="noai">'
+        '<meta name="tdm-reservation" content="1"></head>'
+        f"<body><article><p>{words}</p></article></body></html>"
+    ).encode()
+    headers = [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("X-Robots-Tag", "noindex"),
+        ("X-Robots-Tag", "seekrelay: nofollow"),
+        ("TDM-Reservation", "1"),
+    ]
+    web = Sites(
+        {
+            (A, "/robots.txt"): robots("User-agent: *\nDisallow: /private\n"),
+            (A, "/p"): http(200, headers, body),
+            (B, "/p"): http(200, headers, body),  # b.example has no robots.txt: 404
+        }
+    )
+    fetcher = PageFetcher(resolver=resolver, network_backend=web)
+    provider = LocalProvider(fetcher=fetcher)
+    response = await provider.extract(["https://a.example/p", "https://b.example/p"])
+    first, second = response.pages
+    assert dict(first.signals) == {
+        "robots.txt": "allowed",
+        "header:x-robots-tag": "noindex, seekrelay: nofollow",
+        "header:tdm-reservation": "1",
+        "meta:robots": "noai",
+        "meta:tdm-reservation": "1",
+    }
+    assert dict(second.signals)["robots.txt"] == "no_file"
+    assert first.to_dict()["signals"]["robots.txt"] == "allowed"
+
+    off = LocalProvider(fetcher=fetcher, respect_robots=False)
+    (page_,) = (await off.extract(["https://a.example/p"])).pages
+    assert dict(page_.signals)["robots.txt"] == "not_checked"
+    await fetcher.aclose()
+
+
+async def test_the_robots_signal_is_the_one_of_the_last_hop() -> None:
+    pytest.importorskip("trafilatura")
+    from seekrelay.providers.local import LocalProvider
+
+    words = "Rivers carry sediment from the mountains to the plains every spring. " * 8
+    body = f"<html><body><article><p>{words}</p></article></body></html>".encode()
+    web = Sites(
+        {
+            (A, "/robots.txt"): robots("User-agent: *\nAllow: /\n"),
+            (A, "/go"): moved("https://b.example/p"),
+            (B, "/p"): http(200, [("Content-Type", "text/html")], body),
+        }
+    )
+    fetcher = PageFetcher(resolver=resolver, network_backend=web)
+    (page_,) = (await LocalProvider(fetcher=fetcher).extract(["https://a.example/go"])).pages
+    await fetcher.aclose()
+    assert dict(page_.signals)["robots.txt"] == "no_file"  # b.example's, not a.example's
