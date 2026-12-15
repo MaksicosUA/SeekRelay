@@ -42,7 +42,7 @@ class FakeFetcher:
         self.closed = False
 
     async def fetch(
-        self, url: str, *, max_bytes: int | None = None, accept: object = None
+        self, url: str, *, max_bytes: int | None = None, accept: object = None, check: object = None
     ) -> FetchedPage:
         self.calls.append(url)
         self.active += 1
@@ -280,7 +280,7 @@ class SequenceFetcher:
         self.calls: list[str] = []
 
     async def fetch(
-        self, url: str, *, max_bytes: int | None = None, accept: object = None
+        self, url: str, *, max_bytes: int | None = None, accept: object = None, check: object = None
     ) -> FetchedPage:
         self.calls.append(url)
         outcome = self._script[url].pop(0)

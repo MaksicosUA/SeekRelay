@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import ssl
 import zlib
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 
 import httpcore
@@ -36,6 +36,7 @@ __all__ = [
     "MAX_REDIRECTS",
     "FetchError",
     "FetchedPage",
+    "HopCheck",
     "PageFetcher",
 ]
 
@@ -46,6 +47,9 @@ HTML_TYPES: frozenset[str] = frozenset({"text/html", "application/xhtml+xml", "t
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _ACCEPT = b"text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8"
 _CHUNK = 64 * 1024
+
+HopCheck = Callable[[str], Awaitable[None]]
+"""Called with every URL about to be requested, redirects included; raises to refuse it."""
 
 
 class FetchError(Exception):
@@ -78,6 +82,7 @@ class FetchedPage:
     charset: str | None
     headers: tuple[tuple[str, str], ...]
     body: bytes
+    truncated: bool = False
 
     def header(self, name: str) -> str | None:
         """The first value of a response header (case-insensitive), or ``None``."""
@@ -126,20 +131,45 @@ class PageFetcher:
         url: str,
         *,
         max_bytes: int | None = None,
-        accept: Collection[str] = HTML_TYPES,
+        accept: Collection[str] | None = HTML_TYPES,
+        truncate: bool = False,
+        check: HopCheck | None = None,
     ) -> FetchedPage:
-        """Download ``url``, following redirects; raise :class:`FetchError` on any failure."""
+        """Download ``url``, following redirects; raise :class:`FetchError` on any failure.
+
+        Args:
+            max_bytes: Limit for this download instead of the fetcher's own.
+            accept: Media types taken; ``None`` takes any.
+            truncate: Keep the first ``max_bytes`` of a larger body (``truncated`` is set)
+                instead of failing with ``too_large``.
+            check: Awaited with every URL before it is requested, redirects included, after
+                the checks that need no network; a :class:`FetchError` it raises ends the
+                download (robots.txt is checked this way).
+        """
         limit = self._max_bytes if max_bytes is None else max_bytes
+        if limit <= 0:
+            raise ValueError("max_bytes must be positive")
         try:
-            return await asyncio.wait_for(self._follow(url, limit, accept), self._timeout)
+            return await asyncio.wait_for(
+                self._follow(url, limit, accept, truncate, check), self._timeout
+            )
         except asyncio.TimeoutError:
             raise FetchError("timeout") from None
 
-    async def _follow(self, url: str, limit: int, accept: Collection[str]) -> FetchedPage:
+    async def _follow(
+        self,
+        url: str,
+        limit: int,
+        accept: Collection[str] | None,
+        truncate: bool,
+        check: HopCheck | None,
+    ) -> FetchedPage:
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             target = self._checked(current)
-            status, headers, body = await self._get(target, limit, accept)
+            if check is not None:
+                await check(str(target))
+            status, headers, body, cut = await self._get(target, limit, accept, truncate)
             if status not in _REDIRECTS:
                 media_type, charset = _content_type(headers)
                 return FetchedPage(
@@ -150,6 +180,7 @@ class PageFetcher:
                     charset=charset,
                     headers=headers,
                     body=body,
+                    truncated=cut,
                 )
             location = _first(headers, "location")
             if not location:
@@ -174,8 +205,8 @@ class PageFetcher:
         return target
 
     async def _get(
-        self, target: httpx.URL, limit: int, accept: Collection[str]
-    ) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
+        self, target: httpx.URL, limit: int, accept: Collection[str] | None, truncate: bool
+    ) -> tuple[int, tuple[tuple[str, str], ...], bytes, bool]:
         request_url = httpcore.URL(
             scheme=target.raw_scheme,
             host=target.raw_host,
@@ -194,19 +225,25 @@ class PageFetcher:
                     (k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in response.headers
                 )
                 if status in _REDIRECTS:
-                    return status, received, b""
+                    return status, received, b"", False
                 if not 200 <= status < 300:
                     wait = None
                     if status == 429:
                         wait = parse_retry_after(_first(received, "retry-after"))
                     raise FetchError(f"http_{status}", status, retry_after=wait)
-                if _content_type(received)[0] not in accept:
+                if accept is not None and _content_type(received)[0] not in accept:
                     raise FetchError("not_html", status)
                 declared = _first(received, "content-length")
-                if declared is not None and declared.strip().isdigit() and int(declared) > limit:
+                if (
+                    not truncate
+                    and declared is not None
+                    and declared.strip().isdigit()
+                    and int(declared) > limit
+                ):
                     raise FetchError("too_large", status)
-                body = await _read(response, _first(received, "content-encoding"), limit, status)
-                return status, received, body
+                coding = _first(received, "content-encoding")
+                body, cut = await _read(response, coding, limit, status, truncate)
+                return status, received, body, cut
         except (FetchError, asyncio.CancelledError):
             raise
         except BlockedAddressError as exc:
@@ -222,9 +259,14 @@ class PageFetcher:
 
 
 async def _read(
-    response: httpcore.Response, encoding: str | None, limit: int, status: int
-) -> bytes:
-    """Read and unpack the body; never hold more than ``limit`` unpacked bytes."""
+    response: httpcore.Response, encoding: str | None, limit: int, status: int, truncate: bool
+) -> tuple[bytes, bool]:
+    """Read and unpack the body; never hold more than ``limit`` unpacked bytes.
+
+    Past the limit the download fails with ``too_large``, or with ``truncate`` stops there and
+    returns what it has, flagged as cut. Either way no more than ``limit`` bytes are read off
+    the wire past that point.
+    """
     coding = (encoding or "identity").strip().lower()
     decoder: zlib._Decompress | _Deflate | None
     if coding in ("identity", ""):
@@ -239,8 +281,6 @@ async def _read(
     received = 0
     async for chunk in response.aiter_stream():
         received += len(chunk)
-        if received > limit:  # packed data larger than the limit cannot unpack to less
-            raise FetchError("too_large", status)
         if decoder is None:
             body += chunk
         else:
@@ -248,13 +288,16 @@ async def _read(
                 body += decoder.decompress(chunk, limit + 1 - len(body))
             except zlib.error:
                 raise FetchError("bad_encoding", status) from None
-            if decoder.unconsumed_tail:
+        over = len(body) > limit or (decoder is not None and bool(decoder.unconsumed_tail))
+        # Packed data larger than the limit is not read on, whatever it unpacks to: a stream
+        # of empty deflate blocks would otherwise keep the download busy until the timeout.
+        if over or received > limit:
+            if not truncate:
                 raise FetchError("too_large", status)
-        if len(body) > limit:
-            raise FetchError("too_large", status)
+            return bytes(body[:limit]), True
     if decoder is not None and not decoder.eof:
         raise FetchError("bad_encoding", status)  # cut off in the middle
-    return bytes(body)
+    return bytes(body), False
 
 
 class _Deflate:
