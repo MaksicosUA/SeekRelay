@@ -1983,6 +1983,11 @@ HOSTILE_INPUTS = {
     "halfwidth-voicing-marks": "a" + "\u0301\uff9e" * 40000,
     "base64-chunks": "QUJDRA== " * 9000,
     "base64-chunks-with-percent": (b64("%41 text") + " ") * 6000,
+    # Page masking: phones inside one long web address, book numbers, short card groups.
+    "phones-in-one-address": "https://a.example/" + "0441234567-" * 7000,
+    "addresses-and-phones": "https://a.example/x 0441234567 " * 2600,
+    "book-numbers": "ISBN 978-0-19-512345-6 " * 3400,
+    "short-card-groups": "41 11 " * 13000,
 }
 
 

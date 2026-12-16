@@ -48,8 +48,10 @@ _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _ACCEPT = b"text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8"
 _CHUNK = 64 * 1024
 
-HopCheck = Callable[[str], Awaitable[None]]
-"""Called with every URL about to be requested, redirects included; raises to refuse it."""
+HopCheck = Callable[[str], Awaitable[object]]
+"""Called with every URL about to be requested, redirects included; raises to refuse it.
+
+What it returns is ignored here."""
 
 
 class FetchError(Exception):

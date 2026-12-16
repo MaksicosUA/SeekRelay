@@ -1104,7 +1104,18 @@ def test_extracted_page_to_dict_keys() -> None:
         "fetched_at",
         "truncated",
         "content_sha256",
+        "signals",
+        "description",
+        "outline",
     ]
+    assert page.to_dict()["signals"] == {}
+    assert page.signals == ()
+
+
+def test_extracted_page_signals_stay_hashable() -> None:
+    page = ExtractedPage("https://a.example/", "t", "local", signals=(("robots.txt", "allowed"),))
+    assert hash(page) == hash(page)
+    assert page.to_dict()["signals"] == {"robots.txt": "allowed"}
 
 
 def test_extract_response_providers_default_to_empty() -> None:

@@ -1,4 +1,8 @@
-"""Shared fixtures. No test touches the network: HTTP goes through httpx.MockTransport."""
+"""Shared fixtures. No test touches the network: HTTP goes through httpx.MockTransport.
+
+Only the loopback interface carries real connections: ``tests/test_real_socket.py`` and
+``tests/test_cli_process.py`` run servers on 127.0.0.1.
+"""
 
 from __future__ import annotations
 

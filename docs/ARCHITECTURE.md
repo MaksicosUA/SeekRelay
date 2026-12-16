@@ -27,6 +27,9 @@ flowchart LR
     Cache -.-> Store
     Quota -.-> Store[("DiskStore<br/>SQLite file, optional")]
     SR -.->|on_event| App
+    SR --> PL["LocalProvider<br/>extract only"]
+    PL --> WF["PageFetcher + RobotsChecker<br/>checked on connect"]
+    WF -->|HTTP/HTTPS| Web[(web pages)]
     SR --> P1[TavilyProvider]
     SR --> P2[BraveProvider]
     SR --> P4[ExaProvider]
@@ -44,6 +47,12 @@ flowchart LR
 | `errors.py` | Exception hierarchy; `retryable` and `fallback` flags drive the relay |
 | `providers/base.py` | Owns the `httpx.AsyncClient`, sends requests, maps transport errors and HTTP status codes to exceptions |
 | `providers/*.py` | Translate `SearchQuery` to one API and the answer back; provider-specific status codes |
+| `providers/local.py` | Provider `local`: fetches and extracts pages in this process (`extract` only, extra `extract`); decides which failed URLs go on |
+| `_netguard.py` | Public-address check and the network backend that applies it where the socket is opened |
+| `_webfetch.py` | `PageFetcher`: one guarded download with redirects checked hop by hop, size and time limits, no proxies or cookies |
+| `_robots.py` | robots.txt (RFC 9309): fetched through `PageFetcher`, own matcher, bounded cache per site |
+| `_extract.py` | Hidden-element removal, trafilatura in a daemon thread, links/images/outline options, strict decoding |
+| `_fallback.py` | Which failure codes of `local` may go on to the next provider; `blocked_*`/`robots_*` never |
 | `relay.py` | Ordering, retries, fallback, cooldown, cache, de-duplication, time budget, rate limit, sync wrapper |
 | `events.py` | `RelayEvent` for `on_event`, the counters and up/down state behind `stats()` and `status()` |
 | `pii.py` | Detects e-mails, Luhn-valid card numbers, mod-97-valid IBANs, Ukrainian tax numbers and secrets (phones optional) |
@@ -96,7 +105,10 @@ sequenceDiagram
 ```
 
 `extract()` follows the same loop, restricted to providers with
-`supports_extract = True`, for at most 100 URLs per call. Each step is counted and, with
+`supports_extract = True`, for at most 100 URLs per call. It hands on per URL: a URL the
+answering provider failed on goes to the next one only if `provider.forwards(failure)` says
+so (`local`: the codes in `SEEKRELAY_EXTRACT_FALLBACK`; other providers: never), and the
+answers are merged in the order of the URLs ([EXTRACTION.md](EXTRACTION.md)). Each step is counted and, with
 `on_event`, reported as an event ([MONITORING.md](MONITORING.md)).
 
 ## Error model

@@ -45,7 +45,7 @@ from .errors import (
     QueryRejectedError,
     SeekRelayError,
 )
-from .models import ExtractResponse, SearchDepth, SearchResponse, TimeRange, Topic
+from .models import LLM_LINK_MODES, ExtractResponse, SearchDepth, SearchResponse, TimeRange, Topic
 from .relay import SeekRelay
 
 EXIT_OK, EXIT_PROVIDER, EXIT_USAGE, EXIT_REJECTED, EXIT_OUTPUT = 0, 1, 2, 3, 4
@@ -84,6 +84,12 @@ def _one_of(kind: type[Enum]) -> Callable[[str], str]:
         return value
 
     return parse
+
+
+def _link_mode(value: str) -> str:
+    if value not in LLM_LINK_MODES:
+        raise argparse.ArgumentTypeError("invalid choice (choose from rewrite, text, keep)")
+    return value
 
 
 def _choices_metavar(kind: type[Enum]) -> str:
@@ -144,11 +150,39 @@ def _build_parser() -> argparse.ArgumentParser:
         help="include full page text (Tavily); --format llm shows up to 1500 characters a result",
     )
     search.add_argument("--format", choices=["text", "json", "llm"], default="text")
+    search.add_argument(
+        "--llm-images",
+        action="store_const",
+        const=True,
+        default=None,
+        help="with --format llm: keep markdown images (default from SEEKRELAY_LLM_IMAGES)",
+    )
+    search.add_argument(
+        "--llm-links",
+        type=_link_mode,
+        default=None,
+        metavar="{rewrite,text,keep}",
+        help="with --format llm: how links are shown (default from SEEKRELAY_LLM_LINKS)",
+    )
 
     extract = sub.add_parser("extract", help="extract clean content from URLs")
     extract.add_argument("urls", nargs="+")
     extract.add_argument("--advanced", action="store_true")
     extract.add_argument("--format", choices=["text", "json", "llm"], default="text")
+    extract.add_argument(
+        "--llm-images",
+        action="store_const",
+        const=True,
+        default=None,
+        help="with --format llm: keep markdown images (default from SEEKRELAY_LLM_IMAGES)",
+    )
+    extract.add_argument(
+        "--llm-links",
+        type=_link_mode,
+        default=None,
+        metavar="{rewrite,text,keep}",
+        help="with --format llm: how links are shown (default from SEEKRELAY_LLM_LINKS)",
+    )
 
     sub.add_parser("providers", help="show configured providers in priority order")
     return parser
@@ -229,12 +263,19 @@ class _SafeFormatter(logging.Formatter):
         return strip_invisible(super().format(record))
 
 
-def _print_search(response: SearchResponse, fmt: str, *, raw: bool = False) -> None:
+def _print_search(
+    response: SearchResponse,
+    fmt: str,
+    *,
+    raw: bool = False,
+    images: bool | None = None,
+    links: str | None = None,
+) -> None:
     if fmt == "json":
         _emit(_dump_json(response.to_dict()))
         return
     if fmt == "llm":
-        _emit(response.to_llm_context(use_raw_content=raw))
+        _emit(response.to_llm_context(use_raw_content=raw, images=images, links=links))
         return
     source = "cache" if response.from_cache else f"{response.latency_ms:.0f} ms"
     _emit(f"[{response.provider}] {len(response.results)} results · {source}")
@@ -253,12 +294,14 @@ def _print_search(response: SearchResponse, fmt: str, *, raw: bool = False) -> N
             _emit(textwrap.indent(textwrap.fill(snippet, 96), "   "))
 
 
-def _print_extract(response: ExtractResponse, fmt: str) -> None:
+def _print_extract(
+    response: ExtractResponse, fmt: str, *, images: bool | None = None, links: str | None = None
+) -> None:
     if fmt == "json":
         _emit(_dump_json(response.to_dict()))
         return
     if fmt == "llm":
-        _emit(response.to_llm_context())
+        _emit(response.to_llm_context(images=images, links=links))
         return
     mixed = len(response.providers) > 1  # some URLs went on to a backup provider
     label = "+".join(response.providers) if mixed else response.provider
@@ -303,9 +346,16 @@ async def _run(
                 "include_raw_content": args.raw,
             }
             response = await relay.search(args.query, **options)
-            _print_search(response, args.format, raw=args.raw)
+            _print_search(
+                response, args.format, raw=args.raw, images=args.llm_images, links=args.llm_links
+            )
             return EXIT_OK
-        _print_extract(await relay.extract(args.urls, advanced=args.advanced), args.format)
+        _print_extract(
+            await relay.extract(args.urls, advanced=args.advanced),
+            args.format,
+            images=args.llm_images,
+            links=args.llm_links,
+        )
         return EXIT_OK
 
 

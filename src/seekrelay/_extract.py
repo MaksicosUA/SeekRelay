@@ -42,12 +42,18 @@ with warnings.catch_warnings():
     from trafilatura.metadata import Document
     from trafilatura.settings import Extractor
 
+from ._text import one_line
 from ._webfetch import FetchedPage
 from .providers.base import EXTRACT_FORMATS
 
 __all__ = [
     "DEFAULT_EXTRACT_TIMEOUT",
     "DEFAULT_MAX_PARALLEL",
+    "IMAGE_SCHEMES",
+    "LINK_SCHEMES",
+    "MAX_SIGNAL_CHARS",
+    "OUTLINE_HEADER",
+    "SIGNAL_META",
     "ExtractionError",
     "PageText",
     "TextExtractor",
@@ -58,6 +64,20 @@ __all__ = [
 DEFAULT_EXTRACT_TIMEOUT = 10.0  # seconds per page, waiting for a free slot included
 DEFAULT_MAX_PARALLEL = 4
 INTERSTITIAL_MAX_WORDS = 200
+SIGNAL_META = ("robots", "seekrelay", "tdm-reservation", "tdm-policy")
+"""``<meta name=...>`` whose ``content`` goes into a page's signals: what the page says about
+crawlers (``robots``, our own token) and text and data mining (TDMRep)."""
+LINK_SCHEMES = frozenset({"http", "https", "mailto"})
+"""Schemes a link may keep its address with; any other link keeps only its text."""
+IMAGE_SCHEMES = frozenset({"http", "https"})
+"""Schemes an image may have; any other image is left out."""
+MAX_SIGNAL_CHARS = 1024  # one signal's value is cut to this length
+OUTLINE_HEADER = "## Contents"
+MAX_DESCRIPTION_CHARS = 1024  # the page's description is cut to this length
+MAX_HEADING_CHARS = 300  # one heading in the outline is cut to this length
+MAX_OUTLINE_ENTRIES = 500  # headings kept in the outline at most
+_HEADING_LEVEL = re.compile(r"h([1-6])")
+_MAX_SIGNAL_TAGS = 16  # tags of one name read at most
 
 _T = TypeVar("_T")
 
@@ -80,7 +100,12 @@ _XML_DECLARATION = re.compile(r"\A\s*<\?xml[^>]*\?>")
 _CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})\s?|(.))", re.S)
 _ALWAYS_HIDDEN = frozenset({"script", "style", "noscript", "template"})
+_URL_NOISE = re.compile(r"[\x00-\x20\x7f]")  # browsers drop these inside a URL's scheme
+_SCHEME = re.compile(r"([a-z][a-z0-9+.-]*):")
 _KEPT_SCRIPTS = frozenset({"application/ld+json"})  # page facts (date, title), never shown
+_UNSAFE_TAG = "seekrelay-unsafe"  # marks an element of trafilatura's tree to strip
+# Characters that make markdown out of plain text: emphasis, code, links, images, autolinks, HTML.
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_~\[\]<>])")
 
 # Markers of a page that stands in for the content. Checked only when the visible text is short.
 _INTERSTITIAL_MARKUP = (
@@ -125,6 +150,11 @@ class PageText:
     content: str
     title: str | None = None
     published_at: str | None = None
+    description: str | None = None
+    outline: tuple[tuple[int, str], ...] = ()
+    """Headings of the main text as ``(level, text)``, all levels, in page order."""
+    meta: tuple[tuple[str, str], ...] = ()
+    """``<meta>`` values a page states about its use, as written: see :data:`SIGNAL_META`."""
 
 
 def decode_body(body: bytes, charset: str | None = None) -> str:
@@ -152,8 +182,33 @@ def decode_body(body: bytes, charset: str | None = None) -> str:
     raise ExtractionError("bad_encoding")
 
 
-def extract_text(page: FetchedPage, *, format: str = "markdown") -> PageText:
-    """Extract the visible main text of a fetched page. Blocking: run it off the event loop."""
+def extract_text(
+    page: FetchedPage,
+    *,
+    format: str = "markdown",
+    links: bool = False,
+    images: bool = False,
+    unsafe_urls: bool = False,
+    outline: bool = True,
+    outline_depth: int | None = None,
+) -> PageText:
+    """Extract the visible main text of a fetched page. Blocking: run it off the event loop.
+
+    By default the text only: a link keeps its text, images are left out. With
+    ``format="markdown"``, ``links=True`` keeps links as ``[text](url)`` and ``images=True``
+    images as ``![alt](src)``, their addresses made absolute against the page's final URL.
+    ``format="text"`` is plain text: no links, no images. Hidden elements are always removed.
+    Addresses that are no place on the web (``javascript:``, ``data:`` and the like, see
+    :data:`LINK_SCHEMES` and :data:`IMAGE_SCHEMES`) are removed too, unless
+    ``unsafe_urls=True``: markdown holding them is dangerous to render.
+
+    With ``outline`` the markdown starts with the page's title, its description and a table of
+    contents of the main text's headings down to ``outline_depth`` (``None``: every level the
+    page has), then ``---`` and the text. ``description`` and ``outline`` are returned as
+    fields in any format.
+    """
+    if outline_depth is not None and not 1 <= outline_depth <= 6:
+        raise ValueError("outline_depth must be from 1 to 6, or None for every level")
     if format not in EXTRACT_FORMATS:
         raise ValueError("format must be 'markdown' or 'text'")
     html = decode_body(page.body, page.charset)
@@ -165,26 +220,91 @@ def extract_text(page: FetchedPage, *, format: str = "markdown") -> PageText:
     tree = _parse(html)
     shown_instead = " ".join(_text_of(el) for el in tree.iter("noscript", "title"))
     _drop_hidden(tree)
+    meta = _meta_signals(tree)
+    markdown = format == "markdown"
+    links = links and markdown
+    images = images and markdown
+    if not unsafe_urls:
+        _drop_unsafe_targets(tree, links=links, images=images)
     options = Extractor(
-        output_format="markdown" if format == "markdown" else "txt",
+        output_format="markdown" if markdown else "txt",
         comments=False,
-        links=False,
-        images=False,
+        links=links,
+        images=images,
         with_metadata=True,
         url=page.final_url,
     )
     document = bare_extraction(tree, options=options, as_dict=False)
-    content, title, published = "", None, None
+    content, title, published, description = "", None, None, None
+    headings: tuple[tuple[int, str], ...] = ()
     if isinstance(document, Document):
+        if not unsafe_urls:
+            _drop_unsafe_output(document, links=links, images=images)
         options.with_metadata = False  # the facts go to fields, not into a header in the text
         content = determine_returnstring(document, options).strip()
-        title = document.title or None
+        title = one_line(document.title or "") or None
         published = document.date or None
+        description = one_line(document.description or "")[:MAX_DESCRIPTION_CHARS] or None
+        headings = _headings(document.body)
     if _is_interstitial(html, f"{content} {shown_instead}", content):
         raise ExtractionError("interstitial")
     if not content:
         raise ExtractionError("empty")
-    return PageText(content=content, title=title, published_at=published)
+    if outline and markdown:
+        content = _with_outline(content, title, description, headings, outline_depth)
+    return PageText(
+        content=content,
+        title=title,
+        published_at=published,
+        description=description,
+        outline=headings,
+        meta=meta,
+    )
+
+
+def _headings(body: Any) -> tuple[tuple[int, str], ...]:
+    """``(level, text)`` of every heading trafilatura kept in the main text, in order."""
+    if body is None:
+        return ()
+    found: list[tuple[int, str]] = []
+    for el in body.iter("head"):
+        level = _HEADING_LEVEL.fullmatch((el.get("rend") or "").strip().lower())
+        text = one_line(" ".join(el.itertext()))[:MAX_HEADING_CHARS]
+        if level and text:
+            found.append((int(level.group(1)), text))
+            if len(found) >= MAX_OUTLINE_ENTRIES:
+                break
+    return tuple(found)
+
+
+def _with_outline(
+    body: str,
+    title: str | None,
+    description: str | None,
+    headings: tuple[tuple[int, str], ...],
+    depth: int | None,
+) -> str:
+    """The title, the description and a table of contents in front of ``body``.
+
+    Their text is the page's own and is written as text: markdown in it is escaped, as
+    trafilatura escapes the body, so a title cannot add a link or an image.
+    """
+    parts = []
+    head = [f"# {_escape_markdown(title)}"] if title else []
+    if description:
+        head.append(f"> {_escape_markdown(description)}")
+    if head:
+        parts.append("\n".join(head))
+    shown = [(level, text) for level, text in headings if depth is None or level <= depth]
+    if shown:
+        top = min(level for level, _ in shown)
+        lines = [OUTLINE_HEADER] + [
+            f"{'  ' * (level - top)}- {_escape_markdown(text)}" for level, text in shown
+        ]
+        parts.append("\n".join(lines))
+    if not parts:
+        return body
+    return "\n\n".join(parts) + "\n\n---\n\n" + body
 
 
 class TextExtractor:
@@ -198,6 +318,11 @@ class TextExtractor:
         *,
         timeout: float = DEFAULT_EXTRACT_TIMEOUT,
         max_parallel: int = DEFAULT_MAX_PARALLEL,
+        links: bool = False,
+        images: bool = False,
+        unsafe_urls: bool = False,
+        outline: bool = True,
+        outline_depth: int | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -205,13 +330,23 @@ class TextExtractor:
             raise ValueError("max_parallel must be at least 1")
         self._timeout = timeout
         self._slots = asyncio.Semaphore(max_parallel)
+        if outline_depth is not None and not 1 <= outline_depth <= 6:
+            raise ValueError("outline_depth must be from 1 to 6, or None for every level")
+        self._options: dict[str, Any] = {
+            "links": links,
+            "images": images,
+            "unsafe_urls": unsafe_urls,
+            "outline": outline,
+            "outline_depth": outline_depth,
+        }
 
     async def extract(self, page: FetchedPage, *, format: str = "markdown") -> PageText:
         if format not in EXTRACT_FORMATS:
             raise ValueError("format must be 'markdown' or 'text'")
         try:
             return await asyncio.wait_for(
-                self._run(extract_text, page, format=format), self._timeout
+                self._run(extract_text, page, format=format, **self._options),
+                self._timeout,
             )
         except ExtractionError:
             raise
@@ -298,6 +433,64 @@ def _drop_hidden(tree: Any) -> None:
             el.drop_tree()  # keeps the text that follows the element
 
 
+def _drop_unsafe_targets(tree: Any, *, links: bool, images: bool) -> None:
+    """Strip what would turn into a dangerous address in the markdown.
+
+    A link whose scheme is not in :data:`LINK_SCHEMES` loses its ``href`` (its text stays); an
+    image whose scheme is not in :data:`IMAGE_SCHEMES` is removed. Browsers ignore tabs and
+    line breaks inside a scheme, so ``java&#9;script:`` counts as ``javascript:``.
+    """
+    if links:
+        for el in tree.iter("a"):
+            href = el.get("href")
+            if href is not None and not _scheme_allowed(href, LINK_SCHEMES):
+                del el.attrib["href"]
+    if images:
+        unsafe = [
+            el for el in tree.iter("img") if not _scheme_allowed(el.get("src") or "", IMAGE_SCHEMES)
+        ]
+        for el in unsafe:
+            if el.getparent() is not None:
+                el.drop_tree()
+
+
+def _drop_unsafe_output(document: Any, *, links: bool, images: bool) -> None:
+    """The check of :func:`_drop_unsafe_targets` on what trafilatura made of the page.
+
+    trafilatura chooses an image's address itself, from lazy-loading attributes (``data-src``
+    and the like), ``srcset`` or a ``<source>`` of a ``<picture>`` before ``src``, so the
+    address it writes is checked here: a link with another scheme keeps its text only, an
+    image with another scheme is left out.
+    """
+    for body in (document.body, getattr(document, "commentsbody", None)):
+        if body is None:
+            continue
+        marked = False
+        if links:
+            for el in body.iter("ref"):
+                target = el.get("target")
+                if target is not None and not _scheme_allowed(target, LINK_SCHEMES):
+                    el.tag, marked = _UNSAFE_TAG, True
+        if images:
+            for el in body.iter("graphic"):
+                if not _scheme_allowed(el.get("src") or "", IMAGE_SCHEMES):
+                    el.tag, marked = _UNSAFE_TAG, True
+        if marked:
+            # The element goes, its text and the text after it stay (an image has no text).
+            etree.strip_tags(body, _UNSAFE_TAG)
+
+
+def _escape_markdown(text: str) -> str:
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
+
+
+def _scheme_allowed(address: str, schemes: frozenset[str]) -> bool:
+    """True for a relative address or one whose scheme is in ``schemes``."""
+    cleaned = _URL_NOISE.sub("", address).lower()
+    found = _SCHEME.match(cleaned)
+    return found is None or found.group(1) in schemes
+
+
 def _is_hidden(el: Any) -> bool:
     tag = el.tag.lower()
     if tag in _ALWAYS_HIDDEN:
@@ -330,6 +523,25 @@ def _css_unescape(match: re.Match[str]) -> str:
         code = int(match.group(1), 16)
         return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "\ufffd"
     return match.group(2)
+
+
+def _meta_signals(tree: Any) -> tuple[tuple[str, str], ...]:
+    """``content`` of the ``<meta>`` tags named in :data:`SIGNAL_META`, joined per name.
+
+    Read after hidden parts are dropped, so a tag inside ``<noscript>`` or ``<template>`` does
+    not count. Values are taken as written, on one line, and cut to a fixed length.
+    """
+    found: dict[str, list[str]] = {}
+    for el in tree.iter("meta"):
+        name = (el.get("name") or "").strip().lower()
+        content = el.get("content")
+        if name in SIGNAL_META and content is not None:
+            values = found.setdefault(name, [])
+            if len(values) < _MAX_SIGNAL_TAGS:
+                values.append(one_line(content))
+    return tuple(
+        (name, ", ".join(found[name])[:MAX_SIGNAL_CHARS]) for name in SIGNAL_META if name in found
+    )
 
 
 def _text_of(el: Any) -> str:

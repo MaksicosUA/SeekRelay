@@ -6,6 +6,65 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+The own page extractor, complete. Coming from 0.4.1, read this entry together with
+[0.5.0a1](#050a1---2026-12-14): everything listed there under "Not yet in this pre-release"
+is done here. `pip install "seekrelay[extract]"` installs provider `local`; without the extra
+the package behaves as 0.4.1 did, apart from the masking and the `to_llm_context()` changes
+below.
+
+### Changed
+- Personal data in returned pages and search results is masked by default, for every
+  provider: e-mail addresses, card numbers, IBANs, secrets, Ukrainian tax numbers and phone
+  numbers become `[EMAIL]`, `[CARD]`, `[IBAN]`, `[SECRET]`, `[TAX_ID]`, `[PHONE]` in pages
+  (`content`, `title`, `description`, `outline`) and results (`title`, `snippet`,
+  `raw_content`, `answer`). `SEEKRELAY_ALLOW_PII=true` (`SeekRelay(allow_pii=True)`) returns
+  the text as it is, as 0.4.1 did. `PIIGuard.redact(text)` masks any text the same way.
+  Numbers that only look like a phone or a card stay: inside web addresses, ISBNs and ISSNs,
+  lists of short groups, cards in groups shorter than four digits (the query guard still
+  reads those as cards).
+
+### Added
+- `to_llm_context()` rewrites markdown images and links, for pages from any provider and for
+  search results: an image becomes `[image: alt]` (its address goes), and a link becomes
+  `text (url)` with the URL percent-encoded.
+  Markdown left after that is broken up (`![` -> `! [`, `](` -> `] (`). `SEEKRELAY_LLM_IMAGES`
+  (`false`) and `SEEKRELAY_LLM_LINKS` (`rewrite`, `text`, `keep`), also
+  `SeekRelay(llm_images=, llm_links=)`, `to_llm_context(images=, links=)` and the CLI flags
+  `--llm-images` and `--llm-links`. With `text`, `mailto:` and `tel:` links keep their address.
+- robots.txt for provider `local`, on by default (`SEEKRELAY_RESPECT_ROBOTS`,
+  `LocalProvider(respect_robots=)`), as RFC 9309 describes: the file is fetched through the
+  same guarded fetcher as the pages (at most 500 KiB), the group for `seekrelay` or else `*`
+  applies, the longest rule wins and `Allow` wins a tie, `*` and a final `$` work. Every
+  redirect of a page is checked against its own site's file. A 4xx answer means no file;
+  429, 5xx, a timeout, a network or TLS error or redirect trouble refuse the URL with
+  `robots_unreachable`. Answers are kept per site for an hour (a failure for 60 seconds), for
+  at most 256 sites. Refused URLs never go to Tavily.
+- Page header for `local` (`SEEKRELAY_EXTRACT_OUTLINE`, on by default): the markdown starts
+  with the title, the page's description and a table of contents of the main text's headings,
+  then `---` and the text. `SEEKRELAY_EXTRACT_OUTLINE_DEPTH` sets the deepest level (`1`-`6`,
+  default `auto`: every level the page has).
+- Links and images on request for `local`: `SEEKRELAY_EXTRACT_LINKS=true` keeps links as
+  `[text](url)`, `SEEKRELAY_EXTRACT_IMAGES=true` keeps images as `![alt](src)`, with absolute
+  addresses. Off by default: a page is its text. Links to `javascript:`, `data:`, `file:` and
+  other non-web addresses keep only their text, and such images are left out, unless
+  `SEEKRELAY_EXTRACT_UNSAFE_URLS=true`.
+- `ExtractedPage.description`, `ExtractedPage.outline` (every heading as `(level, text)`) and
+  `ExtractedPage.signals`: what the site says about the use of the page, as stated
+  (`robots.txt` result, `X-Robots-Tag`, `<meta name="robots">`, TDMRep header and tags).
+- `docs/EXTRACTION.md`: what a page contains, what is removed for safety and why, every
+  setting, robots.txt, safe fetching, failure codes and the fallback to Tavily. `docs/` and the
+  README now describe provider `local`.
+- Tests for hostile servers and hostile robots.txt files, and tests over real sockets on the
+  loopback interface: the address guard, the TLS name check, redirects, size and time limits,
+  and provider `local` from download to masked text.
+- `docs/LIVE_CHECK.md`: `local` and Tavily compared on 20 public pages.
+
+### Fixed
+- The phone rule of `PIIGuard(detect_phones=True)` found no number followed by a full stop
+  (`call +380 44 123 4567.`); a dot with more after it (a version) still ends the match.
+
 ## [0.5.0a1] - 2026-12-14
 
 A pre-release of the own page extractor. `pip install seekrelay` keeps installing 0.4.1;

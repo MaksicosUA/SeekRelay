@@ -14,6 +14,20 @@ Variables (all optional except at least one provider's credentials):
 ``SEEKRELAY_FETCH_RETRY_429``   ``local``: longest ``Retry-After`` in seconds (at most
                                 ``60``) waited out for one more try after a 429 answer;
                                 ``0`` turns it off. Default ``5``.
+``SEEKRELAY_EXTRACT_LINKS``     ``local``: ``true`` keeps links as ``[text](url)`` in
+                                markdown; otherwise a link keeps its text only. Default
+                                ``false``.
+``SEEKRELAY_EXTRACT_IMAGES``    ``local``: ``true`` keeps images as ``![alt](src)`` in
+                                markdown; otherwise they are left out. Default ``false``.
+``SEEKRELAY_EXTRACT_UNSAFE_URLS`` ``local``: ``true`` keeps links and images with
+                                ``javascript:``, ``data:``, ``file:`` and other non-web
+                                addresses (dangerous to render). Default ``false``.
+``SEEKRELAY_EXTRACT_OUTLINE``   ``local``: start the markdown with the title, the description
+                                and a table of contents; ``false`` turns it off. Default
+                                ``true``.
+``SEEKRELAY_EXTRACT_OUTLINE_DEPTH`` ``local``: deepest heading level in that table of contents,
+                                ``1`` to ``6``, or ``auto`` for every level the page has.
+                                Default ``auto``.
 ``SEEKRELAY_RESPECT_ROBOTS``    ``local``: obey each site's robots.txt (RFC 9309); ``false``
                                 skips it. Default ``true``.
 ``SEEKRELAY_EXTRACT_FALLBACK``  ``local``: failure codes for which a URL goes on to the next
@@ -53,6 +67,12 @@ Variables (all optional except at least one provider's credentials):
                                 Default ``1``.
 ``SEEKRELAY_QUOTA_STOP``        ``false`` only warns when a quota is used up instead
                                 of skipping the provider. Default ``true``.
+``SEEKRELAY_LLM_IMAGES``        ``true`` keeps markdown images in ``to_llm_context()``.
+                                Default ``false``: they become ``[image: alt]``.
+``SEEKRELAY_LLM_LINKS``         ``rewrite`` (``text (url)``), ``text`` or ``keep``.
+                                Default ``rewrite``.
+``SEEKRELAY_ALLOW_PII``         ``true`` returns pages and results without masking
+                                personal data. Default ``false`` (masked).
 =============================== ===================================================
 
 Providers missing credentials are skipped, so one ``.env`` works on machines with different
@@ -74,6 +94,7 @@ from typing import Any
 
 from ._fallback import DEFAULT_FALLBACK_REASONS, check_fallback_reasons
 from .errors import ConfigurationError, NoProviderConfiguredError
+from .models import LLM_LINK_MODES
 from .pii import PIIGuard
 from .providers import (
     EXTRACT_EXTRA_HINT,
@@ -318,8 +339,35 @@ def _fetch_settings(env: Mapping[str, str], common: Mapping[str, Any]) -> dict[s
         "max_parallel": common["max_concurrency"] or DEFAULT_LOCAL_PARALLEL,
         "retry_429_wait": float(retry_429),
         "respect_robots": _bool(env, "SEEKRELAY_RESPECT_ROBOTS", True),
+        "links": _bool(env, "SEEKRELAY_EXTRACT_LINKS", False),
+        "images": _bool(env, "SEEKRELAY_EXTRACT_IMAGES", False),
+        "unsafe_urls": _bool(env, "SEEKRELAY_EXTRACT_UNSAFE_URLS", False),
+        "outline": _bool(env, "SEEKRELAY_EXTRACT_OUTLINE", True),
+        "outline_depth": _outline_depth(env),
         "fallback_on": _fallback_reasons(env),
     }
+
+
+def _outline_depth(env: Mapping[str, str]) -> int | None:
+    """``SEEKRELAY_EXTRACT_OUTLINE_DEPTH``: ``None`` for ``auto``; the value is never quoted."""
+    name = "SEEKRELAY_EXTRACT_OUTLINE_DEPTH"
+    value = (env.get(name) or "").strip().lower()
+    if value in ("", "auto"):
+        return None
+    if value not in ("1", "2", "3", "4", "5", "6"):
+        raise ConfigurationError(f"{name} must be auto or a heading level from 1 to 6")
+    return int(value)
+
+
+def _llm_links(env: Mapping[str, str]) -> str:
+    """``SEEKRELAY_LLM_LINKS``: rewrite, text or keep; the value is never quoted."""
+    name = "SEEKRELAY_LLM_LINKS"
+    value = (env.get(name) or "").strip().lower()
+    if not value:
+        return "rewrite"
+    if value not in LLM_LINK_MODES:
+        raise ConfigurationError(f"{name} must be rewrite, text or keep")
+    return value
 
 
 def _fallback_reasons(env: Mapping[str, str]) -> frozenset[str]:
@@ -459,6 +507,9 @@ def build_relay_from_env(
         "cache_path": _get(env, "SEEKRELAY_CACHE_PATH"),
         "quota_reset_day": reset_day,
         "quota_stop": _bool(env, "SEEKRELAY_QUOTA_STOP", True),
+        "llm_images": _bool(env, "SEEKRELAY_LLM_IMAGES", False),
+        "llm_links": _llm_links(env),
+        "allow_pii": _bool(env, "SEEKRELAY_ALLOW_PII", False),
     }
     providers = build_providers_from_env(env, order=order)
     built = {p.name for p in providers}
