@@ -67,6 +67,10 @@ Variables (all optional except at least one provider's credentials):
                                 Default ``1``.
 ``SEEKRELAY_QUOTA_STOP``        ``false`` only warns when a quota is used up instead
                                 of skipping the provider. Default ``true``.
+``SEEKRELAY_LLM_IMAGES``        ``true`` keeps markdown images in ``to_llm_context()``.
+                                Default ``false``: they become ``[image: alt]``.
+``SEEKRELAY_LLM_LINKS``         ``rewrite`` (``text (url)``), ``text`` or ``keep``.
+                                Default ``rewrite``.
 =============================== ===================================================
 
 Providers missing credentials are skipped, so one ``.env`` works on machines with different
@@ -88,6 +92,7 @@ from typing import Any
 
 from ._fallback import DEFAULT_FALLBACK_REASONS, check_fallback_reasons
 from .errors import ConfigurationError, NoProviderConfiguredError
+from .models import LLM_LINK_MODES
 from .pii import PIIGuard
 from .providers import (
     EXTRACT_EXTRA_HINT,
@@ -352,6 +357,17 @@ def _outline_depth(env: Mapping[str, str]) -> int | None:
     return int(value)
 
 
+def _llm_links(env: Mapping[str, str]) -> str:
+    """``SEEKRELAY_LLM_LINKS``: rewrite, text or keep; the value is never quoted."""
+    name = "SEEKRELAY_LLM_LINKS"
+    value = (env.get(name) or "").strip().lower()
+    if not value:
+        return "rewrite"
+    if value not in LLM_LINK_MODES:
+        raise ConfigurationError(f"{name} must be rewrite, text or keep")
+    return value
+
+
 def _fallback_reasons(env: Mapping[str, str]) -> frozenset[str]:
     """``SEEKRELAY_EXTRACT_FALLBACK`` as a set of failure codes; the value is never quoted."""
     name = "SEEKRELAY_EXTRACT_FALLBACK"
@@ -489,6 +505,8 @@ def build_relay_from_env(
         "cache_path": _get(env, "SEEKRELAY_CACHE_PATH"),
         "quota_reset_day": reset_day,
         "quota_stop": _bool(env, "SEEKRELAY_QUOTA_STOP", True),
+        "llm_images": _bool(env, "SEEKRELAY_LLM_IMAGES", False),
+        "llm_links": _llm_links(env),
     }
     providers = build_providers_from_env(env, order=order)
     built = {p.name for p in providers}

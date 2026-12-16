@@ -1093,6 +1093,33 @@ def test_raw_llm_output_shows_the_page_text_up_to_1500_characters(
         assert body == "short snippet\n"
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], "See docs (https://x.example/d) [image: logo]\n"),
+        (["--llm-links", "text"], "See docs [image: logo]\n"),
+        (
+            ["--llm-images", "--llm-links", "keep"],
+            "See [docs](https://x.example/d) ![logo](https://x.example/l.png)\n",
+        ),
+    ],
+    ids=["default", "text", "keep"],
+)
+def test_llm_flags_change_images_and_links(
+    flags: list[str],
+    expected: str,
+    fake_relay: _FakeRelayFactory,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    content = "See [docs](https://x.example/d) ![logo](https://x.example/l.png)"
+    result = {"url": "https://x.example/", "content": content}
+    fake_relay.providers[:] = [_tavily_replying(results=[result])]
+    assert main(["search", "q", "--format", "llm", *flags]) == EXIT_OK
+
+    out = capsys.readouterr().out
+    assert out.split("<result ", 1)[1].split("\n", 1)[1].split("</result>", 1)[0] == expected
+
+
 def test_raw_option_help_names_the_limit(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         main(["search", "--help"])
