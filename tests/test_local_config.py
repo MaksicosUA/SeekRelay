@@ -251,6 +251,16 @@ def test_a_never_forwarded_reason_stops_the_configuration(with_extra: None) -> N
         (
             {},
             {
+                "links": False,
+                "images": False,
+                "unsafe_urls": False,
+                "outline": True,
+                "outline_depth": None,
+            },
+        ),
+        (
+            {"SEEKRELAY_EXTRACT_LINKS": "true", "SEEKRELAY_EXTRACT_IMAGES": "yes"},
+            {
                 "links": True,
                 "images": True,
                 "unsafe_urls": False,

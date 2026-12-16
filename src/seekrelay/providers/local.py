@@ -81,8 +81,8 @@ class LocalProvider(SearchProvider):
         fallback_on: Failure codes for which a URL goes on to the next provider that can
             extract; ``None`` means :data:`~seekrelay._fallback.DEFAULT_FALLBACK_REASONS`, an
             empty collection turns it off. ``blocked_*`` and ``robots_*`` raise ``ValueError``.
-        links: In markdown, keep links as ``[text](url)``; ``False`` keeps their text only.
-        images: In markdown, keep images as ``![alt](src)``; ``False`` leaves them out.
+        links: In markdown, keep links as ``[text](url)``; by default a link keeps its text.
+        images: In markdown, keep images as ``![alt](src)``; by default they are left out.
         outline: In markdown, start with the title, the description and a table of contents
             of the headings; ``description`` and ``outline`` are page fields either way.
         outline_depth: Deepest heading level in that table of contents (1-6); ``None`` takes
@@ -114,8 +114,8 @@ class LocalProvider(SearchProvider):
         max_parallel: int = DEFAULT_MAX_PARALLEL_FETCHES,
         fallback_on: Collection[str] | None = None,
         retry_429_wait: float = DEFAULT_RETRY_429_WAIT,
-        links: bool = True,
-        images: bool = True,
+        links: bool = False,
+        images: bool = False,
         unsafe_urls: bool = False,
         outline: bool = True,
         outline_depth: int | None = None,

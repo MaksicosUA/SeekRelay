@@ -183,21 +183,21 @@ def extract_text(
     page: FetchedPage,
     *,
     format: str = "markdown",
-    links: bool = True,
-    images: bool = True,
+    links: bool = False,
+    images: bool = False,
     unsafe_urls: bool = False,
     outline: bool = True,
     outline_depth: int | None = None,
 ) -> PageText:
     """Extract the visible main text of a fetched page. Blocking: run it off the event loop.
 
-    With ``format="markdown"`` links stay as ``[text](url)`` and images as ``![alt](src)``,
-    their addresses made absolute against the page's final URL; ``links=False`` keeps the
-    text of a link only, ``images=False`` leaves images out. ``format="text"`` is plain text:
-    no links, no images. Hidden elements are always removed. Addresses that are no place on
-    the web (``javascript:``, ``data:`` and the like, see :data:`LINK_SCHEMES` and
-    :data:`IMAGE_SCHEMES`) are removed too, unless ``unsafe_urls=True``: markdown holding them
-    is dangerous to render.
+    By default the text only: a link keeps its text, images are left out. With
+    ``format="markdown"``, ``links=True`` keeps links as ``[text](url)`` and ``images=True``
+    images as ``![alt](src)``, their addresses made absolute against the page's final URL.
+    ``format="text"`` is plain text: no links, no images. Hidden elements are always removed.
+    Addresses that are no place on the web (``javascript:``, ``data:`` and the like, see
+    :data:`LINK_SCHEMES` and :data:`IMAGE_SCHEMES`) are removed too, unless
+    ``unsafe_urls=True``: markdown holding them is dangerous to render.
 
     With ``outline`` the markdown starts with the page's title, its description and a table of
     contents of the main text's headings down to ``outline_depth`` (``None``: every level the
@@ -307,8 +307,8 @@ class TextExtractor:
         *,
         timeout: float = DEFAULT_EXTRACT_TIMEOUT,
         max_parallel: int = DEFAULT_MAX_PARALLEL,
-        links: bool = True,
-        images: bool = True,
+        links: bool = False,
+        images: bool = False,
         unsafe_urls: bool = False,
         outline: bool = True,
         outline_depth: int | None = None,

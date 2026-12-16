@@ -189,12 +189,24 @@ def test_markdown_keeps_structure_and_text_does_not() -> None:
     assert "Deltas" in text
 
 
-def test_links_and_images_stay_as_on_the_page() -> None:
+def test_by_default_the_text_only() -> None:
+    body = article(
+        '<p>See <a href="https://elsewhere.example/x">the map</a> '
+        '<img src="https://tracker.example/p.png" alt="ALT-TEXT"> here.</p>'
+    )
+    content = extract_text(page(body)).content
+    assert "the map" in content
+    assert "elsewhere.example" not in content
+    assert "tracker.example" not in content
+    assert "![" not in content
+
+
+def test_links_and_images_as_on_the_page_on_request() -> None:
     body = article(
         '<p>See <a href="https://elsewhere.example/x">the map</a> and <a href="/local">ours</a> '
         '<img src="https://tracker.example/p.png" alt="ALT-TEXT"> here.</p>'
     )
-    content = extract_text(page(body)).content
+    content = extract_text(page(body), links=True, images=True).content
     assert "[the map](https://elsewhere.example/x)" in content
     assert "[ours](https://news.example/local)" in content  # made absolute
     assert "![ALT-TEXT](https://tracker.example/p.png)" in content
@@ -202,7 +214,7 @@ def test_links_and_images_stay_as_on_the_page() -> None:
     assert "fingerprint" not in content
 
 
-def test_links_and_images_can_be_turned_off() -> None:
+def test_links_and_images_off_explicitly() -> None:
     body = article(
         '<p>See <a href="https://elsewhere.example/x">the map</a> '
         '<img src="https://tracker.example/p.png" alt="ALT-TEXT"> here.</p>'
@@ -219,7 +231,7 @@ def test_plain_text_has_no_links_or_images() -> None:
         '<p>See <a href="https://elsewhere.example/x">the map</a> '
         '<img src="https://tracker.example/p.png" alt="ALT-TEXT"> here.</p>'
     )
-    content = extract_text(page(body), format="text").content
+    content = extract_text(page(body), format="text", links=True, images=True).content
     assert "the map" in content
     assert "](" not in content
 
@@ -238,7 +250,8 @@ def test_plain_text_has_no_links_or_images() -> None:
     ],
 )
 def test_links_to_no_place_on_the_web_keep_only_their_text(href: str) -> None:
-    content = extract_text(page(article(f'<p>Click <a href="{href}">here please</a> now.</p>')))
+    body = article(f'<p>Click <a href="{href}">here please</a> now.</p>')
+    content = extract_text(page(body), links=True)
     assert "here please" in content.content
     assert "script" not in content.content.lower()
     assert "data:" not in content.content and "file:" not in content.content
@@ -248,19 +261,21 @@ def test_links_to_no_place_on_the_web_keep_only_their_text(href: str) -> None:
     "src", ["javascript:alert(1)", "data:image/png;base64,AAAA", "file:///x.png"]
 )
 def test_images_from_no_place_on_the_web_are_left_out(src: str) -> None:
-    content = extract_text(page(article(f'<p>Look <img src="{src}" alt="PIC"> there.</p>'))).content
+    body = article(f'<p>Look <img src="{src}" alt="PIC"> there.</p>')
+    content = extract_text(page(body), images=True).content
     assert "PIC" not in content
     assert src.split(":")[0] not in content
 
 
 def test_mailto_links_stay() -> None:
-    content = extract_text(page(article('<p>Write <a href="mailto:a@b.example">to us</a>.</p>')))
+    body = article('<p>Write <a href="mailto:a@b.example">to us</a>.</p>')
+    content = extract_text(page(body), links=True)
     assert "[to us](mailto:a@b.example)" in content.content
 
 
 def test_unsafe_addresses_can_be_kept_on_request() -> None:
     body = article('<p>Click <a href="javascript:alert(1)">here please</a> now.</p>')
-    content = extract_text(page(body), unsafe_urls=True).content
+    content = extract_text(page(body), links=True, unsafe_urls=True).content
     assert "javascript:alert(1)" in content
 
 
