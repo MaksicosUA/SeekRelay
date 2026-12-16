@@ -307,8 +307,7 @@ src/seekrelay/
 
 - All providers are covered by tests against mocked HTTP responses built from the
   providers' documentation (October and November 2026). SearXNG, Tavily and Exa have also
-  been checked live; the Brave Search API has not yet, so run a smoke test with your key
-  before relying on it.
+  been checked live.
 - `local` reads static HTML only (no JavaScript); text hidden by external style sheets stays
   in the text. `to_llm_context()` does not yet strip markdown images and links, which matters
   only if you switch them on ([docs/EXTRACTION.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/EXTRACTION.md#limitations)).
