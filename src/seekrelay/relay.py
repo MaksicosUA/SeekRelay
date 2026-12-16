@@ -574,11 +574,13 @@ class SeekRelay:
                 continue
 
             response.results = dedupe_results(response.results)
-            await self._mask_results(response)
             self._succeeded(provider, "search", response.latency_ms, backup=bool(attempts))
             await self._spend(
                 provider, "search", functools.partial(provider.search_credits, search_query)
             )
+            # After the credits are counted: masking may wait for a thread, and a cancel there
+            # must not lose what the provider already charged.
+            await self._mask_results(response)
             if not response.results and self._fallback_on_empty:
                 attempts.append(
                     ProviderAttempt(provider.name, "EmptyResult", "provider returned no results")
@@ -808,10 +810,19 @@ class SeekRelay:
                 outline=tuple((level, redact(text)) for level, text in page.outline),
             )
 
-        return [
-            await self._off_the_loop(functools.partial(mask, page), len(page.content))
+        def mask_all() -> list[ExtractedPage]:
+            return [mask(page) for page in pages]
+
+        # One decision for all pages and every masked field: a hundred pages just under the
+        # limit would hold the loop as long as one page far over it.
+        size = sum(
+            len(page.content)
+            + len(page.title or "")
+            + len(page.description or "")
+            + sum(len(text) for _, text in page.outline)
             for page in pages
-        ]
+        )
+        return await self._off_the_loop(mask_all, size)
 
     def _resolve_budget(self, value: float | _Unset | None) -> float | None:
         if isinstance(value, _Unset):

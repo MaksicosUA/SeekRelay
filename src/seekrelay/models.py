@@ -109,6 +109,9 @@ _MD_LINK_RE = re.compile(
 _MD_DEFINITION_RE = re.compile(r"(?m)^( {0,3}\[[^\[\]\n]{1,999}\]):")
 # Text read past the limit, so that a link that starts before the cut is still whole.
 _MD_MARGIN = 8192
+# Rewriting shortens text (an image becomes "[image: alt]"), so the part read grows until enough
+# is left to fill the limit, but no further than this: past it the text is marked as cut.
+_MD_MAX_READ = 1_000_000
 # Stands for the "](" of a kept image while the rest is broken up. Private use characters are
 # removed with the invisible ones before the rewriting, so the text cannot hold it.
 _KEPT_IMAGE_MARK = "\ue000"
@@ -427,13 +430,30 @@ def _prepare_text(value: str, limit: int = 0, options: LLMOptions | None = None)
     """
     text = strip_invisible(value)
     if options is not None and options.changes_text:
-        if limit > 0:
-            text = text[: limit + _MD_MARGIN]
-        text = _rewrite_markdown(text, options)
+        text = _rewrite_enough(text, limit, options)
     if limit > 0:
         # One character over the limit, so that _truncate still marks the text as cut.
         text = text[: limit + 1]
     return text.translate(_LOOKALIKES)
+
+
+def _rewrite_enough(text: str, limit: int, options: LLMOptions) -> str:
+    """Rewrite as much of ``text`` as it takes to have more than ``limit`` characters left.
+
+    The part read grows four times at each step, so the work stays linear in what is read.
+    When the text runs past :data:`_MD_MAX_READ` before that, what was rewritten ends in
+    ``…``, so it is never shown as the whole text.
+    """
+    if limit <= 0:
+        return _rewrite_markdown(text, options)
+    read = limit + _MD_MARGIN
+    while True:
+        done = _rewrite_markdown(text[:read], options)
+        if len(done) > limit or read >= len(text):
+            return done
+        if read >= _MD_MAX_READ:
+            return done.rstrip() + "…"
+        read = min(read * 4, _MD_MAX_READ)
 
 
 def _escape_text(value: str, limit: int, options: LLMOptions | None = None) -> str:

@@ -47,6 +47,9 @@ The text of the page, with its own headings ...
   headings of the main text, then `---`. Menus, footers and sidebars are not part of the main
   text and do not appear in the contents. `SEEKRELAY_EXTRACT_OUTLINE_DEPTH` sets the deepest
   heading level shown: `1` to `6`, or `auto` (default) for every level the page has.
+  Their text is written as text: markdown characters in it (`[`, `]`, `<`, `*` and the like)
+  are escaped, as in the main text. The `title`, `description` and `outline` fields keep the
+  page's own text.
 - **Text**: the visible main text of the page with its headings, lists and tables.
 - **Links** (`SEEKRELAY_EXTRACT_LINKS`, off by default): off, a link keeps its text only; on,
   it stays as `[text](https://...)`.
@@ -126,7 +129,8 @@ browser and stays in the text: treat page text as untrusted in any case (`to_llm
 `javascript:`, `vbscript:`, `data:`, `file:` or any scheme other than `http`, `https` and
 `mailto` keeps its text only, and an image that is not `http` or `https` is left out. Tabs and
 line breaks inside the scheme do not hide it (`java&#9;script:` counts as `javascript:`).
-Markdown holding such an address is dangerous to render: a click runs a script or opens a local
+The address checked is the one that ends up in the text, wherever the page put it: `href`,
+`src`, lazy-loading attributes such as `data-src`, or `srcset`. Markdown holding such an address is dangerous to render: a click runs a script or opens a local
 file. `SEEKRELAY_EXTRACT_UNSAFE_URLS=true` keeps them, for example to archive pages exactly;
 do not render such text.
 

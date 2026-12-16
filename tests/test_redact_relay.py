@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -91,6 +92,37 @@ async def test_a_large_page_is_masked_in_a_thread() -> None:
     async with SeekRelay([PIIProvider(content)]) as relay:
         response = await relay.extract("https://x.example/")
     assert response.pages[0].content == (MASKED + "\n") * 2000
+
+
+async def test_many_small_pages_are_masked_in_a_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each page alone is small; together they would hold the event loop.
+    threads: list[int] = []
+    original = asyncio.to_thread
+
+    async def counting(func, /, *args, **kwargs):  # type: ignore[no-untyped-def]
+        threads.append(1)
+        return await original(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", counting)
+    urls = [f"https://x.example/{i}" for i in range(100)]
+    content = (PII + "\n") * 40  # about 3,000 characters a page
+    async with SeekRelay([PIIProvider(content)]) as relay:
+        response = await relay.extract(urls)
+    assert len(response.pages) == 100
+    assert all(page.content == (MASKED + "\n") * 40 for page in response.pages)
+    assert threads == [1]  # one thread for all pages
+
+
+async def test_credits_are_counted_before_masking() -> None:
+    class Broken:
+        def redact(self, text: str) -> str:
+            raise RuntimeError("masking failed")
+
+    async with SeekRelay([PIIProvider()]) as relay:
+        relay._redactor = Broken()  # type: ignore[assignment]
+        with pytest.raises(RuntimeError):
+            await relay.search("q")
+        assert relay.stats().providers["pii"].credits_used == 1
 
 
 async def test_memory_cache_keeps_the_masked_text() -> None:

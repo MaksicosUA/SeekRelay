@@ -205,3 +205,40 @@ def test_hostile_input_stays_fast(text: str, options: LLMOptions) -> None:
     elapsed = time.perf_counter() - started
     assert elapsed < 2
     assert "](" not in result
+
+
+def test_a_long_page_that_shrinks_when_rewritten_still_fills_the_limit() -> None:
+    image = "![a](https://e.example/" + "b" * 180 + ") "
+    response = ExtractResponse(
+        provider="local",
+        pages=[ExtractedPage(url="https://a.example/", content=image * 1000, provider="local")],
+    )
+    context = response.to_llm_context(max_chars_per_page=2000)
+    body = context.split("\n", 3)[-1]
+    assert body.count("[image: a]") > 150
+    assert "\u2026" in context  # marked as cut
+
+
+def test_a_page_wholly_rewritten_is_not_marked_as_cut() -> None:
+    link = "[go](https://e.example/" + "b" * 150 + ") "
+    response = ExtractResponse(
+        provider="local",
+        pages=[ExtractedPage(url="https://a.example/", content=link * 300, provider="local")],
+    )
+    context = response.to_llm_context(max_chars_per_page=2000, links="text")
+    assert context.count("go") == 300
+    assert "\u2026" not in context
+
+
+def test_text_past_the_most_read_is_marked_as_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    from seekrelay import models
+
+    monkeypatch.setattr(models, "_MD_MAX_READ", 20_000)
+    image = "![a](https://e.example/" + "b" * 180 + ") "
+    response = ExtractResponse(
+        provider="local",
+        pages=[ExtractedPage(url="https://a.example/", content=image * 1000, provider="local")],
+    )
+    context = response.to_llm_context(max_chars_per_page=2000)
+    assert "\u2026" in context
+    assert context.count("[image: a]") < 120

@@ -103,6 +103,9 @@ _ALWAYS_HIDDEN = frozenset({"script", "style", "noscript", "template"})
 _URL_NOISE = re.compile(r"[\x00-\x20\x7f]")  # browsers drop these inside a URL's scheme
 _SCHEME = re.compile(r"([a-z][a-z0-9+.-]*):")
 _KEPT_SCRIPTS = frozenset({"application/ld+json"})  # page facts (date, title), never shown
+_UNSAFE_TAG = "seekrelay-unsafe"  # marks an element of trafilatura's tree to strip
+# Characters that make markdown out of plain text: emphasis, code, links, images, autolinks, HTML.
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_~\[\]<>])")
 
 # Markers of a page that stands in for the content. Checked only when the visible text is short.
 _INTERSTITIAL_MARKUP = (
@@ -235,6 +238,8 @@ def extract_text(
     content, title, published, description = "", None, None, None
     headings: tuple[tuple[int, str], ...] = ()
     if isinstance(document, Document):
+        if not unsafe_urls:
+            _drop_unsafe_output(document, links=links, images=images)
         options.with_metadata = False  # the facts go to fields, not into a header in the text
         content = determine_returnstring(document, options).strip()
         title = one_line(document.title or "") or None
@@ -279,17 +284,23 @@ def _with_outline(
     headings: tuple[tuple[int, str], ...],
     depth: int | None,
 ) -> str:
-    """The title, the description and a table of contents in front of ``body``."""
+    """The title, the description and a table of contents in front of ``body``.
+
+    Their text is the page's own and is written as text: markdown in it is escaped, as
+    trafilatura escapes the body, so a title cannot add a link or an image.
+    """
     parts = []
-    head = [f"# {title}"] if title else []
+    head = [f"# {_escape_markdown(title)}"] if title else []
     if description:
-        head.append(f"> {description}")
+        head.append(f"> {_escape_markdown(description)}")
     if head:
         parts.append("\n".join(head))
     shown = [(level, text) for level, text in headings if depth is None or level <= depth]
     if shown:
         top = min(level for level, _ in shown)
-        lines = [OUTLINE_HEADER] + [f"{'  ' * (level - top)}- {text}" for level, text in shown]
+        lines = [OUTLINE_HEADER] + [
+            f"{'  ' * (level - top)}- {_escape_markdown(text)}" for level, text in shown
+        ]
         parts.append("\n".join(lines))
     if not parts:
         return body
@@ -441,6 +452,36 @@ def _drop_unsafe_targets(tree: Any, *, links: bool, images: bool) -> None:
         for el in unsafe:
             if el.getparent() is not None:
                 el.drop_tree()
+
+
+def _drop_unsafe_output(document: Any, *, links: bool, images: bool) -> None:
+    """The check of :func:`_drop_unsafe_targets` on what trafilatura made of the page.
+
+    trafilatura chooses an image's address itself, from lazy-loading attributes (``data-src``
+    and the like), ``srcset`` or a ``<source>`` of a ``<picture>`` before ``src``, so the
+    address it writes is checked here: a link with another scheme keeps its text only, an
+    image with another scheme is left out.
+    """
+    for body in (document.body, getattr(document, "commentsbody", None)):
+        if body is None:
+            continue
+        marked = False
+        if links:
+            for el in body.iter("ref"):
+                target = el.get("target")
+                if target is not None and not _scheme_allowed(target, LINK_SCHEMES):
+                    el.tag, marked = _UNSAFE_TAG, True
+        if images:
+            for el in body.iter("graphic"):
+                if not _scheme_allowed(el.get("src") or "", IMAGE_SCHEMES):
+                    el.tag, marked = _UNSAFE_TAG, True
+        if marked:
+            # The element goes, its text and the text after it stay (an image has no text).
+            etree.strip_tags(body, _UNSAFE_TAG)
+
+
+def _escape_markdown(text: str) -> str:
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
 
 
 def _scheme_allowed(address: str, schemes: frozenset[str]) -> bool:

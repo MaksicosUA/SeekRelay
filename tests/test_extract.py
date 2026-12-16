@@ -267,6 +267,37 @@ def test_images_from_no_place_on_the_web_are_left_out(src: str) -> None:
     assert src.split(":")[0] not in content
 
 
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        'data-src="javascript:alert(1)//a.png" src="https://img.example/ok.png"',
+        'data-lazy-src="javascript:alert(1)//a.png"',
+        'data-original="data:image/svg+xml;x.png"',
+        'data-src-large="data:image/svg+xml;x.png"',
+        'srcset="javascript:alert(1)//a.png 2x"',
+        'data-srcset="data:image/svg+xml;x.png 2x"',
+    ],
+)
+def test_an_image_address_taken_from_another_attribute_is_checked_too(attributes: str) -> None:
+    # trafilatura reads lazy-loading attributes and srcset before src.
+    body = article(f'<figure><img {attributes} alt="PIC"></figure>')
+    content = extract_text(page(body), images=True).content
+    assert "javascript" not in content and "data:" not in content
+    assert "Rivers carry sediment" in content
+
+
+def test_an_image_in_a_picture_source_is_checked_too() -> None:
+    body = article('<picture><source srcset="javascript:alert(1)//a.png"><img alt="PIC"></picture>')
+    content = extract_text(page(body), images=True).content
+    assert "javascript" not in content
+
+
+def test_a_safe_lazy_loaded_image_stays() -> None:
+    body = article('<figure><img data-src="https://img.example/real.jpg" alt="PIC"></figure>')
+    content = extract_text(page(body), images=True).content
+    assert "![PIC](https://img.example/real.jpg)" in content
+
+
 def test_mailto_links_stay() -> None:
     body = article('<p>Write <a href="mailto:a@b.example">to us</a>.</p>')
     content = extract_text(page(body), links=True)
@@ -521,6 +552,26 @@ def test_the_depth_limits_the_contents_only() -> None:
     assert "Upper Danube" not in head and "Source" not in head
     assert "- Rhine" in head
     assert "### Upper Danube" in outlined(outline_depth=2)  # the text keeps every heading
+
+
+def test_markdown_in_the_title_description_and_headings_is_written_as_text() -> None:
+    head = (
+        "<title>[Click](javascript:alert(1))</title>"
+        "<meta name=description content='![x](data:image/svg+xml,evil.png) **bold**'>"
+    )
+    body = (
+        f"<!doctype html><html><head>{head}</head><body><article>"
+        f"<h2>[a](javascript:alert(2)) and `code`</h2>{PARAGRAPH}{PARAGRAPH}"
+        "</article></body></html>"
+    )
+    result = extract_text(page(body))
+    header = result.content.partition("\n\n---\n\n")[0]
+    assert header.startswith("# \\[Click\\](javascript:alert(1))\n")
+    assert "> !\\[x\\](data:image/svg+xml,evil.png) \\*\\*bold\\*\\*" in header
+    assert "- \\[a\\](javascript:alert(2)) and \\`code\\`" in header
+    # The fields keep the page's own text.
+    assert result.title == "[Click](javascript:alert(1))"
+    assert result.outline[0][1] == "[a](javascript:alert(2)) and `code`"
 
 
 def test_the_outline_can_be_turned_off() -> None:
