@@ -109,6 +109,9 @@ _MD_LINK_RE = re.compile(
 _MD_DEFINITION_RE = re.compile(r"(?m)^( {0,3}\[[^\[\]\n]{1,999}\]):")
 # Text read past the limit, so that a link that starts before the cut is still whole.
 _MD_MARGIN = 8192
+# Stands for the "](" of a kept image while the rest is broken up. Private use characters are
+# removed with the invisible ones before the rewriting, so the text cannot hold it.
+_KEPT_IMAGE_MARK = "\ue000"
 # Links whose address is the information itself: shown even with links="text".
 _CONTACT_SCHEMES = ("mailto", "tel")
 LLM_LINK_MODES = ("rewrite", "text", "keep")
@@ -370,8 +373,8 @@ def _quote_url(url: str) -> str:
 def _rewrite_markdown(text: str, options: LLMOptions) -> str:
     """Show markdown images and links as ``options`` asks; break up what is left.
 
-    Runs on text whose invisible characters are already removed, so a zero-width character
-    cannot hide a link from the pattern. Linear: see ``_MD_LINK_RE``.
+    Runs on text whose invisible characters are already removed (:func:`_prepare_text`), so a
+    zero-width character cannot hide a link from the pattern. Linear: see ``_MD_LINK_RE``.
     """
     if not options.changes_text:
         return text
@@ -379,7 +382,11 @@ def _rewrite_markdown(text: str, options: LLMOptions) -> str:
     def replace(match: re.Match[str]) -> str:
         bang, label, wrapped, bare = match.groups()
         if bang and options.images:
-            return match.group(0)
+            whole = match.group(0)
+            if options.links == "keep":
+                return whole
+            cut = len(label) + 3  # "![" + label + "]"
+            return f"{whole[:cut]}{_KEPT_IMAGE_MARK}{whole[cut + 1 :]}"
         if bang:
             alt = " ".join(label.split())
             return f"[image: {alt}]" if alt else "[image]"
@@ -407,6 +414,7 @@ def _rewrite_markdown(text: str, options: LLMOptions) -> str:
         text = text.replace("![", "! [")
     if options.links != "keep":
         text = _MD_DEFINITION_RE.sub(r"\1 :", text.replace("](", "] ("))
+        text = text.replace(_KEPT_IMAGE_MARK, "(")
     return text
 
 
