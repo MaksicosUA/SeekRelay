@@ -221,8 +221,9 @@ What the masking does not do:
   a number that passes a card check is masked as `[CARD]`;
 - `content_sha256` is the hash of the masked text.
 
-The masking is linear in the text: about 20 ms for a long article (45,000 characters) and
-200 ms for 500 KB of text; large pages are masked outside the event loop.
+The masking is linear in the text: about 25 ms for a long article (45,000 characters) and
+250 ms for 500 KB of text; large pages are masked outside the event loop. An entry of a shared
+cache file (`cache_path`) written without masking is masked when it is read.
 `PIIGuard(detect_phones=True).redact(text)` masks any text the same way (`PIIGuard().redact`
 leaves phone numbers, like the query guard).
 

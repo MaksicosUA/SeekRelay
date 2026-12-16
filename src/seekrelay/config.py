@@ -71,6 +71,8 @@ Variables (all optional except at least one provider's credentials):
                                 Default ``false``: they become ``[image: alt]``.
 ``SEEKRELAY_LLM_LINKS``         ``rewrite`` (``text (url)``), ``text`` or ``keep``.
                                 Default ``rewrite``.
+``SEEKRELAY_ALLOW_PII``         ``true`` returns pages and results without masking
+                                personal data. Default ``false`` (masked).
 =============================== ===================================================
 
 Providers missing credentials are skipped, so one ``.env`` works on machines with different
@@ -507,6 +509,7 @@ def build_relay_from_env(
         "quota_stop": _bool(env, "SEEKRELAY_QUOTA_STOP", True),
         "llm_images": _bool(env, "SEEKRELAY_LLM_IMAGES", False),
         "llm_links": _llm_links(env),
+        "allow_pii": _bool(env, "SEEKRELAY_ALLOW_PII", False),
     }
     providers = build_providers_from_env(env, order=order)
     built = {p.name for p in providers}

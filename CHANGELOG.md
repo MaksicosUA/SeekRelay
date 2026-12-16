@@ -47,6 +47,10 @@ All notable changes to this project are documented here. The format follows
   README now describe provider `local`.
 - Tests for hostile servers and hostile robots.txt files.
 
+### Fixed
+- The phone rule of `PIIGuard(detect_phones=True)` found no number followed by a full stop
+  (`call +380 44 123 4567.`); a dot with more after it (a version) still ends the match.
+
 ## [0.5.0a1] - 2026-12-14
 
 A pre-release of the own page extractor. `pip install seekrelay` keeps installing 0.4.1;

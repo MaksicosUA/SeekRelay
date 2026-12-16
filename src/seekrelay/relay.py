@@ -94,6 +94,8 @@ T = TypeVar("T")
 
 MAX_RETRY_AFTER_COOLDOWN = 3600.0
 DEFAULT_TIME_BUDGET = 30.0
+# Text up to this size is masked on the event loop (a few milliseconds); more goes to a thread.
+_MASK_ON_LOOP_CHARS = 20_000
 DEFAULT_CACHE_MAX_BYTES = 64 * 1024 * 1024
 SLOW_HANDLER_SECONDS = 0.01
 
@@ -241,6 +243,9 @@ class SeekRelay:
             over. Set it to the day your plan renews.
         quota_stop: Skip a provider whose quota is used up until the next period, so the
             next one answers (default). ``False`` only counts and warns.
+        allow_pii: ``False`` (default) masks personal data and secrets in the pages and search
+            results this relay returns (``[EMAIL]``, ``[CARD]``, ``[PHONE]``, ...; see
+            :meth:`PIIGuard.redact`). ``True`` returns the text as it is.
         llm_images, llm_links: Defaults for ``to_llm_context(images=, links=)`` of the
             responses this relay returns (:class:`LLMOptions`): images become
             ``[image: alt]`` and links ``text (url)`` unless set otherwise.
@@ -271,6 +276,7 @@ class SeekRelay:
         quota_stop: bool = True,
         llm_images: bool = False,
         llm_links: str = "rewrite",
+        allow_pii: bool = False,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -295,6 +301,7 @@ class SeekRelay:
             raise ConfigurationError(f"Quotas for unknown providers: {', '.join(unknown)}")
 
         self._llm_options = LLMOptions(images=llm_images, links=llm_links)
+        self._redactor = None if allow_pii else PIIGuard(detect_phones=True)
         self._providers = providers
         self._retry = retry or RetryPolicy()
         self._cache: TTLCache[SearchResponse] | None = (
@@ -516,6 +523,8 @@ class SeekRelay:
             if cached is None and self._disk_cache is not None:
                 # Not copied into memory: the entry there would live a full TTL longer.
                 cached = await self._disk_get(search_query)
+                if cached is not None:  # another process may have written it unmasked
+                    await self._mask_results(cached)
             if cached is not None:
                 logger.debug("cache hit for %r", search_query.text)
                 self._monitor.cache_hits += 1
@@ -565,6 +574,7 @@ class SeekRelay:
                 continue
 
             response.results = dedupe_results(response.results)
+            await self._mask_results(response)
             self._succeeded(provider, "search", response.latency_ms, backup=bool(attempts))
             await self._spend(
                 provider, "search", functools.partial(provider.search_credits, search_query)
@@ -738,6 +748,7 @@ class SeekRelay:
                 logger.info("extract: %d URLs go on to the next provider", len(pending))
         if answered is None:
             raise self._all_failed("extract", attempts)
+        pages = await self._masked_pages(pages)
         order = {url: index for index, url in enumerate(cleaned)}
         last = len(order)
         return ExtractResponse(
@@ -752,6 +763,55 @@ class SeekRelay:
         )
 
     # ------------------------------------------------------------------ internals
+
+    async def _off_the_loop(self, work: Callable[[], T], size: int) -> T:
+        """Run CPU work on the loop when it is small, else in a thread (masking a big page)."""
+        if size <= _MASK_ON_LOOP_CHARS:
+            return work()
+        return await asyncio.to_thread(work)
+
+    async def _mask_results(self, response: SearchResponse) -> None:
+        """Mask personal data in a search response in place, unless ``allow_pii``."""
+        redact = self._redactor.redact if self._redactor is not None else None
+        if redact is None:
+            return
+
+        def mask() -> tuple[list[SearchResult], str | None]:
+            results = [
+                replace(
+                    result,
+                    title=redact(result.title),
+                    snippet=redact(result.snippet),
+                    raw_content=None if result.raw_content is None else redact(result.raw_content),
+                )
+                for result in response.results
+            ]
+            return results, None if response.answer is None else redact(response.answer)
+
+        size = len(response.answer or "") + sum(
+            len(r.title) + len(r.snippet) + len(r.raw_content or "") for r in response.results
+        )
+        response.results, response.answer = await self._off_the_loop(mask, size)
+
+    async def _masked_pages(self, pages: list[ExtractedPage]) -> list[ExtractedPage]:
+        """The pages with personal data masked, unless ``allow_pii``."""
+        redact = self._redactor.redact if self._redactor is not None else None
+        if redact is None:
+            return pages
+
+        def mask(page: ExtractedPage) -> ExtractedPage:
+            return replace(
+                page,
+                content=redact(page.content),
+                title=None if page.title is None else redact(page.title),
+                description=None if page.description is None else redact(page.description),
+                outline=tuple((level, redact(text)) for level, text in page.outline),
+            )
+
+        return [
+            await self._off_the_loop(functools.partial(mask, page), len(page.content))
+            for page in pages
+        ]
 
     def _resolve_budget(self, value: float | _Unset | None) -> float | None:
         if isinstance(value, _Unset):
