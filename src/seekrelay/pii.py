@@ -809,8 +809,8 @@ _REDACTIONS: tuple[tuple[str, str, Callable[[str], Iterator[tuple[int, int]]]], 
     ("detect_tax_ids", "[TAX_ID]", _tax_id_spans),
     ("detect_phones", "[PHONE]", _phone_spans),
 )
-"""Kinds and labels. Overlapping finds become one label: of the find that starts first (the
-longest of those, then the first kind here)."""
+"""Kinds and labels, in order of precedence. Overlapping finds become one label, the one of the
+find that starts first (of finds that start together, the first kind here)."""
 
 
 def _decode_base64_runs(text: str) -> str:
@@ -911,21 +911,21 @@ class PIIGuard:
         found: list[tuple[int, int, int]] = []
         for rank, (switch, _, spans) in enumerate(_REDACTIONS):
             if getattr(self, switch):
-                found.extend((start, -end, rank) for start, end in spans(text) if end > start)
+                found.extend((start, rank, end) for start, end in spans(text) if end > start)
         if not found:
             return text
         found.sort()
         pieces: list[str] = []
         done = 0
         current: list[int] | None = None  # start, end, rank of the label being built
-        for start, negative_end, rank in found:
+        for start, rank, end in found:
             if current is not None and start < current[1]:
-                current[1] = max(current[1], -negative_end)  # an overlap joins the label
+                current[1] = max(current[1], end)  # an overlap joins the label
                 continue
             if current is not None:
                 pieces += (text[done : current[0]], _REDACTIONS[current[2]][1])
                 done = current[1]
-            current = [start, -negative_end, rank]
+            current = [start, end, rank]
         assert current is not None
         pieces += (text[done : current[0]], _REDACTIONS[current[2]][1], text[current[1] :])
         return "".join(pieces)
