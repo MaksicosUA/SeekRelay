@@ -52,6 +52,7 @@ __all__ = [
     "IMAGE_SCHEMES",
     "LINK_SCHEMES",
     "MAX_SIGNAL_CHARS",
+    "OUTLINE_HEADER",
     "SIGNAL_META",
     "ExtractionError",
     "PageText",
@@ -71,6 +72,11 @@ LINK_SCHEMES = frozenset({"http", "https", "mailto"})
 IMAGE_SCHEMES = frozenset({"http", "https"})
 """Schemes an image may have; any other image is left out."""
 MAX_SIGNAL_CHARS = 1024  # one signal's value is cut to this length
+OUTLINE_HEADER = "## Contents"
+MAX_DESCRIPTION_CHARS = 1024  # the page's description is cut to this length
+MAX_HEADING_CHARS = 300  # one heading in the outline is cut to this length
+MAX_OUTLINE_ENTRIES = 500  # headings kept in the outline at most
+_HEADING_LEVEL = re.compile(r"h([1-6])")
 _MAX_SIGNAL_TAGS = 16  # tags of one name read at most
 
 _T = TypeVar("_T")
@@ -141,6 +147,9 @@ class PageText:
     content: str
     title: str | None = None
     published_at: str | None = None
+    description: str | None = None
+    outline: tuple[tuple[int, str], ...] = ()
+    """Headings of the main text as ``(level, text)``, all levels, in page order."""
     meta: tuple[tuple[str, str], ...] = ()
     """``<meta>`` values a page states about its use, as written: see :data:`SIGNAL_META`."""
 
@@ -177,6 +186,8 @@ def extract_text(
     links: bool = True,
     images: bool = True,
     unsafe_urls: bool = False,
+    outline: bool = True,
+    outline_depth: int | None = None,
 ) -> PageText:
     """Extract the visible main text of a fetched page. Blocking: run it off the event loop.
 
@@ -187,7 +198,14 @@ def extract_text(
     the web (``javascript:``, ``data:`` and the like, see :data:`LINK_SCHEMES` and
     :data:`IMAGE_SCHEMES`) are removed too, unless ``unsafe_urls=True``: markdown holding them
     is dangerous to render.
+
+    With ``outline`` the markdown starts with the page's title, its description and a table of
+    contents of the main text's headings down to ``outline_depth`` (``None``: every level the
+    page has), then ``---`` and the text. ``description`` and ``outline`` are returned as
+    fields in any format.
     """
+    if outline_depth is not None and not 1 <= outline_depth <= 6:
+        raise ValueError("outline_depth must be from 1 to 6, or None for every level")
     if format not in EXTRACT_FORMATS:
         raise ValueError("format must be 'markdown' or 'text'")
     html = decode_body(page.body, page.charset)
@@ -214,17 +232,68 @@ def extract_text(
         url=page.final_url,
     )
     document = bare_extraction(tree, options=options, as_dict=False)
-    content, title, published = "", None, None
+    content, title, published, description = "", None, None, None
+    headings: tuple[tuple[int, str], ...] = ()
     if isinstance(document, Document):
         options.with_metadata = False  # the facts go to fields, not into a header in the text
         content = determine_returnstring(document, options).strip()
-        title = document.title or None
+        title = one_line(document.title or "") or None
         published = document.date or None
+        description = one_line(document.description or "")[:MAX_DESCRIPTION_CHARS] or None
+        headings = _headings(document.body)
     if _is_interstitial(html, f"{content} {shown_instead}", content):
         raise ExtractionError("interstitial")
     if not content:
         raise ExtractionError("empty")
-    return PageText(content=content, title=title, published_at=published, meta=meta)
+    if outline and markdown:
+        content = _with_outline(content, title, description, headings, outline_depth)
+    return PageText(
+        content=content,
+        title=title,
+        published_at=published,
+        description=description,
+        outline=headings,
+        meta=meta,
+    )
+
+
+def _headings(body: Any) -> tuple[tuple[int, str], ...]:
+    """``(level, text)`` of every heading trafilatura kept in the main text, in order."""
+    if body is None:
+        return ()
+    found: list[tuple[int, str]] = []
+    for el in body.iter("head"):
+        level = _HEADING_LEVEL.fullmatch((el.get("rend") or "").strip().lower())
+        text = one_line(" ".join(el.itertext()))[:MAX_HEADING_CHARS]
+        if level and text:
+            found.append((int(level.group(1)), text))
+            if len(found) >= MAX_OUTLINE_ENTRIES:
+                break
+    return tuple(found)
+
+
+def _with_outline(
+    body: str,
+    title: str | None,
+    description: str | None,
+    headings: tuple[tuple[int, str], ...],
+    depth: int | None,
+) -> str:
+    """The title, the description and a table of contents in front of ``body``."""
+    parts = []
+    head = [f"# {title}"] if title else []
+    if description:
+        head.append(f"> {description}")
+    if head:
+        parts.append("\n".join(head))
+    shown = [(level, text) for level, text in headings if depth is None or level <= depth]
+    if shown:
+        top = min(level for level, _ in shown)
+        lines = [OUTLINE_HEADER] + [f"{'  ' * (level - top)}- {text}" for level, text in shown]
+        parts.append("\n".join(lines))
+    if not parts:
+        return body
+    return "\n\n".join(parts) + "\n\n---\n\n" + body
 
 
 class TextExtractor:
@@ -241,6 +310,8 @@ class TextExtractor:
         links: bool = True,
         images: bool = True,
         unsafe_urls: bool = False,
+        outline: bool = True,
+        outline_depth: int | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -248,7 +319,15 @@ class TextExtractor:
             raise ValueError("max_parallel must be at least 1")
         self._timeout = timeout
         self._slots = asyncio.Semaphore(max_parallel)
-        self._options = {"links": links, "images": images, "unsafe_urls": unsafe_urls}
+        if outline_depth is not None and not 1 <= outline_depth <= 6:
+            raise ValueError("outline_depth must be from 1 to 6, or None for every level")
+        self._options: dict[str, Any] = {
+            "links": links,
+            "images": images,
+            "unsafe_urls": unsafe_urls,
+            "outline": outline,
+            "outline_depth": outline_depth,
+        }
 
     async def extract(self, page: FetchedPage, *, format: str = "markdown") -> PageText:
         if format not in EXTRACT_FORMATS:

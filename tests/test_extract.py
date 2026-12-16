@@ -267,7 +267,7 @@ def test_unsafe_addresses_can_be_kept_on_request() -> None:
 def test_title_and_date() -> None:
     head = '<title>Rivers</title><meta property="article:published_time" content="2025-03-04">'
     result = extract_text(page(article("", head=head)))
-    assert result == PageText(content=result.content, title="Rivers", published_at="2025-03-04")
+    assert (result.title, result.published_at) == ("Rivers", "2025-03-04")
 
 
 def test_xhtml_with_an_xml_declaration() -> None:
@@ -466,3 +466,86 @@ def test_meta_values_are_one_line_and_bounded() -> None:
 
 def test_plain_text_has_no_meta() -> None:
     assert extract_text(page("just text", media_type="text/plain")).meta == ()
+
+
+# --- outline ----------------------------------------------------------------------------------
+
+SECTIONS = (
+    f"<h1>Rivers</h1>{PARAGRAPH}<h2>Danube <a href='/d'>more</a></h2>{PARAGRAPH}"
+    f"<h3>Upper Danube</h3>{PARAGRAPH}<h4>Source</h4>{PARAGRAPH}<h2>Rhine</h2>{PARAGRAPH}"
+)
+HEAD = '<title>Rivers</title><meta name="description" content="All about\n rivers.">'
+
+
+def outlined(**options: object) -> str:
+    body = f"<html><head>{HEAD}</head><body><nav><h2>Menu</h2></nav><article>{SECTIONS}</article>"
+    body += "<footer><h2>Footer</h2></footer></body></html>"
+    return extract_text(page(body), **options).content  # type: ignore[arg-type]
+
+
+def test_the_markdown_starts_with_title_description_and_contents() -> None:
+    content = outlined()
+    head, sep, rest = content.partition("\n\n---\n\n")
+    assert sep
+    assert head == (
+        "# Rivers\n"
+        "> All about rivers.\n\n"
+        "## Contents\n"
+        "- Rivers\n"
+        "  - Danube more\n"
+        "    - Upper Danube\n"
+        "      - Source\n"
+        "  - Rhine"
+    )
+    assert rest.startswith("# Rivers")
+    assert "Menu" not in head and "Footer" not in head  # the main text's headings only
+
+
+def test_the_depth_limits_the_contents_only() -> None:
+    head = outlined(outline_depth=2).partition("\n\n---\n\n")[0]
+    assert "Upper Danube" not in head and "Source" not in head
+    assert "- Rhine" in head
+    assert "### Upper Danube" in outlined(outline_depth=2)  # the text keeps every heading
+
+
+def test_the_outline_can_be_turned_off() -> None:
+    content = outlined(outline=False)
+    assert "## Contents" not in content and "\n---\n" not in content
+    assert content.startswith("# Rivers")
+
+
+def test_fields_are_set_in_every_format() -> None:
+    body = f"<html><head>{HEAD}</head><body><article>{SECTIONS}</article></body></html>"
+    for format in ("markdown", "text"):
+        result = extract_text(page(body), format=format, outline=False)
+        assert result.description == "All about rivers."
+        assert result.outline == (
+            (1, "Rivers"),
+            (2, "Danube more"),
+            (3, "Upper Danube"),
+            (4, "Source"),
+            (2, "Rhine"),
+        )
+    assert "## Contents" not in extract_text(page(body), format="text").content
+
+
+def test_a_page_without_headings_or_description() -> None:
+    content = extract_text(page(f"<html><body><article>{PARAGRAPH}</article></body></html>"))
+    assert "## Contents" not in content.content
+    assert content.outline == ()
+
+
+def test_hostile_headings_are_one_line_and_bounded() -> None:
+    long = "x" * 1000
+    many = "".join(f"<h2>H{i}\u202e\n{long}</h2>{PARAGRAPH}" for i in range(600))
+    result = extract_text(page(f"<html><body><article>{many}</article></body></html>"))
+    assert len(result.outline) <= _extract.MAX_OUTLINE_ENTRIES
+    assert all(len(text) <= _extract.MAX_HEADING_CHARS for _, text in result.outline)
+    assert all("\n" not in text and "\u202e" not in text for _, text in result.outline)
+
+
+def test_a_bad_depth_is_refused() -> None:
+    with pytest.raises(ValueError):
+        extract_text(page(article("")), outline_depth=0)
+    with pytest.raises(ValueError):
+        TextExtractor(outline_depth=7)

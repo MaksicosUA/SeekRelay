@@ -749,6 +749,10 @@ class ExtractedPage:
     truncated: bool = False
     signals: tuple[tuple[str, str], ...] = ()
     """What the site says about the use of the page, as stated (provider ``local``)."""
+    description: str | None = None
+    """The page's own description of itself (provider ``local``)."""
+    outline: tuple[tuple[int, str], ...] = ()
+    """Headings of the main text as ``(level, text)``, in page order (provider ``local``)."""
 
     @property
     def content_sha256(self) -> str:
@@ -771,6 +775,8 @@ class ExtractedPage:
             "truncated": self.truncated,
             "content_sha256": self.content_sha256,
             "signals": dict(self.signals),
+            "description": self.description,
+            "outline": [{"level": level, "text": text} for level, text in self.outline],
         }
 
 

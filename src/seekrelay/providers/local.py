@@ -83,6 +83,10 @@ class LocalProvider(SearchProvider):
             empty collection turns it off. ``blocked_*`` and ``robots_*`` raise ``ValueError``.
         links: In markdown, keep links as ``[text](url)``; ``False`` keeps their text only.
         images: In markdown, keep images as ``![alt](src)``; ``False`` leaves them out.
+        outline: In markdown, start with the title, the description and a table of contents
+            of the headings; ``description`` and ``outline`` are page fields either way.
+        outline_depth: Deepest heading level in that table of contents (1-6); ``None`` takes
+            every level the page has.
         unsafe_urls: Keep links and images whose address is no place on the web
             (``javascript:``, ``data:``, ``file:`` ...); markdown holding them is dangerous to
             render.
@@ -113,6 +117,8 @@ class LocalProvider(SearchProvider):
         links: bool = True,
         images: bool = True,
         unsafe_urls: bool = False,
+        outline: bool = True,
+        outline_depth: int | None = None,
         respect_robots: bool = True,
         fetcher: PageFetcher | None = None,
         extractor: TextExtractor | None = None,
@@ -144,7 +150,12 @@ class LocalProvider(SearchProvider):
             max_connections=max_parallel,
         )
         self._extractor = extractor or TextExtractor(
-            timeout=extract_timeout, links=links, images=images, unsafe_urls=unsafe_urls
+            timeout=extract_timeout,
+            links=links,
+            images=images,
+            unsafe_urls=unsafe_urls,
+            outline=outline,
+            outline_depth=outline_depth,
         )
         self._robots: RobotsChecker | None = None
         if respect_robots:
@@ -245,6 +256,8 @@ class LocalProvider(SearchProvider):
             published_at=text.published_at,
             fetched_at=fetched_at,
             signals=_signals(fetched, text, robots),
+            description=text.description,
+            outline=text.outline,
         )
 
     async def _download(self, url: str) -> tuple[FetchedPage, str | None]:

@@ -21,6 +21,12 @@ Variables (all optional except at least one provider's credentials):
 ``SEEKRELAY_EXTRACT_UNSAFE_URLS`` ``local``: ``true`` keeps links and images with
                                 ``javascript:``, ``data:``, ``file:`` and other non-web
                                 addresses (dangerous to render). Default ``false``.
+``SEEKRELAY_EXTRACT_OUTLINE``   ``local``: start the markdown with the title, the description
+                                and a table of contents; ``false`` turns it off. Default
+                                ``true``.
+``SEEKRELAY_EXTRACT_OUTLINE_DEPTH`` ``local``: deepest heading level in that table of contents,
+                                ``1`` to ``6``, or ``auto`` for every level the page has.
+                                Default ``auto``.
 ``SEEKRELAY_RESPECT_ROBOTS``    ``local``: obey each site's robots.txt (RFC 9309); ``false``
                                 skips it. Default ``true``.
 ``SEEKRELAY_EXTRACT_FALLBACK``  ``local``: failure codes for which a URL goes on to the next
@@ -328,8 +334,21 @@ def _fetch_settings(env: Mapping[str, str], common: Mapping[str, Any]) -> dict[s
         "links": _bool(env, "SEEKRELAY_EXTRACT_LINKS", True),
         "images": _bool(env, "SEEKRELAY_EXTRACT_IMAGES", True),
         "unsafe_urls": _bool(env, "SEEKRELAY_EXTRACT_UNSAFE_URLS", False),
+        "outline": _bool(env, "SEEKRELAY_EXTRACT_OUTLINE", True),
+        "outline_depth": _outline_depth(env),
         "fallback_on": _fallback_reasons(env),
     }
+
+
+def _outline_depth(env: Mapping[str, str]) -> int | None:
+    """``SEEKRELAY_EXTRACT_OUTLINE_DEPTH``: ``None`` for ``auto``; the value is never quoted."""
+    name = "SEEKRELAY_EXTRACT_OUTLINE_DEPTH"
+    value = (env.get(name) or "").strip().lower()
+    if value in ("", "auto"):
+        return None
+    if value not in ("1", "2", "3", "4", "5", "6"):
+        raise ConfigurationError(f"{name} must be auto or a heading level from 1 to 6")
+    return int(value)
 
 
 def _fallback_reasons(env: Mapping[str, str]) -> frozenset[str]:

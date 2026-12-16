@@ -1105,6 +1105,8 @@ def test_extracted_page_to_dict_keys() -> None:
         "truncated",
         "content_sha256",
         "signals",
+        "description",
+        "outline",
     ]
     assert page.to_dict()["signals"] == {}
     assert page.signals == ()
