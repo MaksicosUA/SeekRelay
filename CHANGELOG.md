@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Masking of personal data in what the library returns, off by default:
+  `SEEKRELAY_REDACT_PII=true` (`SeekRelay(redact_pii=True)`) replaces e-mail addresses, card
+  numbers, IBANs, secrets and Ukrainian tax numbers in pages (`content`, `title`,
+  `description`, `outline`) and search results (`title`, `snippet`, `raw_content`, `answer`)
+  with `[EMAIL]`, `[CARD]`, `[IBAN]`, `[SECRET]`, `[TAX_ID]`, for every provider;
+  `SEEKRELAY_REDACT_PHONES=true` adds `[PHONE]`. `PIIGuard.redact(text)` does the same for any
+  text.
 - `to_llm_context()` no longer passes markdown images and links to a model as they came, for
   pages from any provider and for search results: an image becomes `[image: alt]`, so a
   renderer has nothing to fetch, and a link becomes `text (url)` with the URL percent-encoded.

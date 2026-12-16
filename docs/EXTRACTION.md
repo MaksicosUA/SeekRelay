@@ -185,6 +185,46 @@ marked untrusted ([SECURITY.md](SECURITY.md#prompt-injection-guidance-for-agent-
 `images=True` or `links="keep"` are for interfaces that do not render markdown, or for your
 own processing; do not render such text.
 
+## Masking personal data
+
+Off by default. Two switches, nothing to list:
+
+| Setting | Default | With `true` |
+|---|---|---|
+| `SEEKRELAY_REDACT_PII` | `false` | e-mail addresses, payment cards, IBANs, secrets (API keys, tokens, passwords) and Ukrainian tax numbers become `[EMAIL]`, `[CARD]`, `[IBAN]`, `[SECRET]`, `[TAX_ID]` |
+| `SEEKRELAY_REDACT_PHONES` | `false` | phone numbers become `[PHONE]` too; only together with `SEEKRELAY_REDACT_PII=true` |
+
+Also `SeekRelay(redact_pii=True, redact_phones=True)`. Phones have their own switch because
+the rule also takes version numbers and years for phone numbers.
+
+The data the library returns is masked, not only the text for a model: what your code reads
+is already clean, and so is everything built from it, `to_llm_context()` included.
+
+- Pages (`extract`, any provider): `content`, `title`, `description` and `outline`.
+- Search results (any provider): `title`, `snippet`, `raw_content` and Tavily's `answer`.
+
+```markdown
+Write to [EMAIL] or call [PHONE]. Card for donations: [CARD].
+```
+
+The rules are those of the PII guard for queries ([SECURITY.md](SECURITY.md#pii-guard-details)),
+applied to the text as it is, after invisible characters are removed from it (they could split
+an address so that no rule sees it). An e-mail address is replaced whole, domain included; of a
+`password=...` only the value is.
+
+It is a seatbelt, not a DLP system:
+
+- names, postal addresses, passport and other ID numbers are not found;
+- spellings that only the query guard's normalisation reveals stay: `info [at] example [dot] com`
+  with spaces, full-width digits, percent-encoded or base64-encoded values;
+- a number that passes a card check (an order number, for example) is masked as `[CARD]`;
+- `content_sha256` is the hash of the masked text.
+
+The masking is linear in the text: about 20 ms for a long article (45,000 characters) and
+200 ms for 500 KB of text; large pages are masked outside the event loop. With both switches
+off it costs nothing. If you need it for your own text, `PIIGuard().redact(text)` (with
+`PIIGuard(detect_phones=True)` for phones) returns the same result.
+
 ## robots.txt
 
 `local` obeys each site's robots.txt by default (`SEEKRELAY_RESPECT_ROBOTS`,
