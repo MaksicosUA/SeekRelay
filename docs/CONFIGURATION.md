@@ -8,7 +8,17 @@ and `from_env(**overrides)` win over the environment.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SEEKRELAY_PROVIDERS` | `tavily,brave,exa,searxng` | Priority order, comma-separated. Providers without credentials are skipped and logged ([Logging](#logging)) |
+| `SEEKRELAY_PROVIDERS` | `local,tavily,brave,exa,searxng` | Priority order, comma-separated. Providers without credentials are skipped and logged ([Logging](#logging)). `local` needs no key but the `extract` extra; it only extracts pages |
+| `SEEKRELAY_FETCH_MAX_MB` | `4` | `local`: largest page in MiB after unpacking; any positive number. Up to 8 pages are held at once, so memory is about 8 times this |
+| `SEEKRELAY_FETCH_PORTS` | `80,443` | `local`: ports it may connect to, comma-separated |
+| `SEEKRELAY_FETCH_RETRY_429` | `5` | `local`: longest `Retry-After` in seconds (at most 60) waited out once after a 429 answer; `0` turns the retry off |
+| `SEEKRELAY_EXTRACT_FALLBACK` | see [EXTRACTION.md](EXTRACTION.md#fallback-to-tavily) | `local`: failure codes for which a URL goes on to Tavily; `none` turns it off, `default,<code>` extends the list. `blocked_*` and `robots_*` are refused |
+| `SEEKRELAY_RESPECT_ROBOTS` | `true` | `local`: obey each site's robots.txt (RFC 9309); `false` fetches without reading it |
+| `SEEKRELAY_EXTRACT_OUTLINE` | `true` | `local`: start the markdown with the title, the description and a table of contents |
+| `SEEKRELAY_EXTRACT_OUTLINE_DEPTH` | `auto` | `local`: deepest heading level in that table of contents, `1`-`6`, or `auto` for every level |
+| `SEEKRELAY_EXTRACT_LINKS` | `false` | `local`: `true` keeps links as `[text](url)` in markdown; otherwise a link keeps its text |
+| `SEEKRELAY_EXTRACT_IMAGES` | `false` | `local`: `true` keeps images as `![alt](src)` in markdown; otherwise they are left out |
+| `SEEKRELAY_EXTRACT_UNSAFE_URLS` | `false` | `local`: `true` keeps links and images with `javascript:`, `data:`, `file:` and other non-web addresses (dangerous to render) |
 | `TAVILY_API_KEY` | - | Enables Tavily |
 | `TAVILY_INCLUDE_ANSWER` | `false` | Ask Tavily for a short generated answer (`response.answer`) |
 | `BRAVE_API_KEY` | - | Enables Brave. `BRAVE_SEARCH_API_KEY` is accepted as an alias |
@@ -116,6 +126,7 @@ provider, default 8, `None` for no cap; a request waiting for a slot is not yet 
 
 | Provider | Extra arguments |
 |---|---|
+| `LocalProvider(...)` | `max_bytes`, `fetch_timeout`, `extract_timeout`, `ports`, `max_parallel`, `fallback_on`, `retry_429_wait`, `respect_robots`, `outline`, `outline_depth` (`None` = every level), `links`, `images`, `unsafe_urls`; needs `seekrelay[extract]`. It takes none of the common arguments above: it uses no `httpx` client |
 | `TavilyProvider(api_key, ...)` | `base_url`, `include_answer` |
 | `BraveProvider(api_key, ...)` | `base_url`, `safesearch` (`off`/`moderate`/`strict`), `extra_snippets` |
 | `ExaProvider(api_key, ...)` | `base_url`, `search_type` (`auto`/`fast`/`instant`/`lite`), `highlights` |

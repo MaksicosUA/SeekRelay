@@ -280,8 +280,11 @@ counts SearXNG as free (0 credits).
 
 ## Page extraction
 
-SeekRelay is a search layer. `extract` stays as it is, through Tavily only, and gets no new
-providers or features; only fixes. Put Tavily anywhere in the list to use it. For more than
-that (JavaScript-heavy pages, whole sites, structured data by a schema) use a dedicated
-extraction tool next to SeekRelay, for example a self-hosted Firecrawl or Crawl4AI: search
-finds the links, the extractor reads them.
+Two providers can extract pages: `local` (in your process, no key, extra `extract`) and
+Tavily. With the extra installed `local` comes first and hands the URLs it could not deliver
+to Tavily for the reasons you allow. What `local` returns, what it removes for safety, its
+settings, robots.txt and failure codes are in [EXTRACTION.md](EXTRACTION.md).
+
+`local` runs no JavaScript and reads one page per URL. For JavaScript-heavy pages, whole sites
+or structured data by a schema use a dedicated extraction tool next to SeekRelay, for example a
+self-hosted Firecrawl or Crawl4AI: search finds the links, the extractor reads them.

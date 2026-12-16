@@ -17,7 +17,9 @@ async with SeekRelay.from_env() as relay:
 ```
 
 If Tavily runs out of credits, the same call is served by Brave; if Brave is rate-limited,
-by Exa or your own SearXNG. Application code never changes.
+by Exa or your own SearXNG. Application code never changes. Pages are read in your own
+process, with no key and no third party, and Tavily takes over only the pages that could not
+be read.
 
 ## What sets it apart
 
@@ -37,6 +39,9 @@ out of quota.
   quota or a bad key, the next provider in your order, and a time budget for the whole call.
 - **The budget is under control.** Monthly quotas per provider, a calls-per-minute cap and a
   cache for repeated queries.
+- **Pages read safely, for free.** Provider `local` fetches pages itself: every address is
+  checked where the connection is opened, redirects hop by hop, robots.txt is obeyed, and text
+  hidden from readers is removed before anything reaches your model.
 
 A provider's own SDK talks to that one provider; everything above is what you would otherwise
 build around it yourself.
@@ -80,7 +85,7 @@ between:
 | Type | AI-native search API | Independent web index | Search by meaning, own index | Self-hosted metasearch |
 | Web search | yes | yes | yes | yes |
 | News search | yes | yes | yes (`news` category) | yes (`news` category) |
-| Page extraction | yes (`extract`) | no | no | no |
+| Page extraction | yes (`extract`, credits) | no | no | no |
 | Domain filter | native | `site:` + client-side | native + client-side | `site:` + client-side |
 | Time filter | day/week/month/year | day/week/month/year | day/week/month/year | day/week/month/year* |
 | Cost | credits (free tier) | per request | per request (free tier) | your server only |
@@ -88,19 +93,27 @@ between:
 \* depends on the upstream engines. Details, limits and pricing notes:
 [docs/PROVIDERS.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/PROVIDERS.md).
 
-SeekRelay is a search layer: it finds links and snippets. `extract` stays as it is, through
-Tavily only; for JavaScript-heavy pages, whole sites or structured data use a dedicated
-extraction tool next to it, such as a self-hosted Firecrawl or Crawl4AI.
+Pages are extracted by provider **`local`** in your process (no key, no cost, extra
+`extract`), with Tavily as the fallback for pages `local` could not read. By default a page
+comes back as its text with a title, a description and a table of contents; links and images
+can be switched on. What is removed for safety, every setting and the failure codes:
+[docs/EXTRACTION.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/EXTRACTION.md). `local` runs no JavaScript: for
+JavaScript-heavy pages, whole sites or structured data use a dedicated extraction tool next to
+it, such as a self-hosted Firecrawl or Crawl4AI.
 
 ## Install
 
-Requires Python 3.10+. The only runtime dependency is `httpx`.
+Requires Python 3.10+. The only required dependency is `httpx`.
 
 ```bash
-pip install seekrelay
+pip install "seekrelay[extract]"   # or plain seekrelay: search only, extract through Tavily
 export TAVILY_API_KEY=tvly-...   # or BRAVE_API_KEY, or SEARXNG_BASE_URL
 seekrelay search "fastapi background tasks" -n 3
+seekrelay extract https://docs.python.org/3/library/asyncio.html   # no key needed
 ```
+
+The extra `extract` adds trafilatura and lxml for provider `local`; without it, the package
+depends on `httpx` only.
 
 To keep settings in a file, save
 [.env.example](https://github.com/MaksicosUA/SeekRelay/blob/main/.env.example) as `.env` and
@@ -241,6 +254,7 @@ Providers without credentials are skipped, so one `.env` works everywhere.
 |---|---|
 | [docs/ARCHITECTURE.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/ARCHITECTURE.md) | Components, request flow, error model, design decisions |
 | [docs/PROVIDERS.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/PROVIDERS.md) | Parameter mapping, limits and pricing notes per provider |
+| [docs/EXTRACTION.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/EXTRACTION.md) | Page extraction by `local`: what a page contains, what is removed for safety, settings, robots.txt, failure codes |
 | [docs/CONFIGURATION.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/CONFIGURATION.md) | Environment variables and constructor options |
 | [docs/MONITORING.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/MONITORING.md) | Events, counters and provider state: how to see that search is degrading |
 | [docs/SECURITY.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/SECURITY.md) | Threat model: prompt injection, data leakage, keys, self-hosting |
@@ -275,8 +289,14 @@ src/seekrelay/
 ├── quota.py          # credits per provider and month
 ├── config.py         # env-based construction, .env reader
 ├── cli.py            # seekrelay command
+├── _netguard.py      # public addresses only, checked where the socket is opened
+├── _webfetch.py      # guarded page download (redirects, limits, no proxies)
+├── _robots.py        # robots.txt (RFC 9309)
+├── _extract.py       # hidden elements out, text, outline, links and images
+├── _fallback.py      # which failed URLs may go on to Tavily
 └── providers/
     ├── base.py       # SearchProvider ABC, HTTP + error mapping
+    ├── local.py      # pages fetched and extracted in this process
     ├── tavily.py
     ├── brave.py
     ├── exa.py
@@ -289,8 +309,9 @@ src/seekrelay/
   providers' documentation (October and November 2026). SearXNG, Tavily and Exa have also
   been checked live; the Brave Search API has not yet, so run a smoke test with your key
   before relying on it.
-- Only Tavily implements `extract`, and `extract` gets no new providers: SeekRelay is a
-  search layer.
+- `local` reads static HTML only (no JavaScript); text hidden by external style sheets stays
+  in the text. `to_llm_context()` does not yet strip markdown images and links, which matters
+  only if you switch them on ([docs/EXTRACTION.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/EXTRACTION.md#limitations)).
 - The counters and the rate limit are per-process and in-memory. The cache and the quota
   counts are too, unless `cache_path` names a file; quota counts are the relay's own
   estimate (`sync_quotas()` raises it to Tavily's number when that is higher).

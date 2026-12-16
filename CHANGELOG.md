@@ -6,6 +6,32 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- robots.txt for provider `local`, on by default (`SEEKRELAY_RESPECT_ROBOTS`,
+  `LocalProvider(respect_robots=)`), as RFC 9309 describes: the file is fetched through the
+  same guarded fetcher as the pages (at most 500 KiB), the group for `seekrelay` or else `*`
+  applies, the longest rule wins and `Allow` wins a tie, `*` and a final `$` work. Every
+  redirect of a page is checked against its own site's file. A 4xx answer means no file;
+  429, 5xx, a timeout, a network or TLS error or redirect trouble refuse the URL with
+  `robots_unreachable`. Answers are kept per site for an hour (a failure for 60 seconds), for
+  at most 256 sites. Refused URLs never go to Tavily.
+- Page header for `local` (`SEEKRELAY_EXTRACT_OUTLINE`, on by default): the markdown starts
+  with the title, the page's description and a table of contents of the main text's headings,
+  then `---` and the text. `SEEKRELAY_EXTRACT_OUTLINE_DEPTH` sets the deepest level (`1`-`6`,
+  default `auto`: every level the page has).
+- Links and images on request for `local`: `SEEKRELAY_EXTRACT_LINKS=true` keeps links as
+  `[text](url)`, `SEEKRELAY_EXTRACT_IMAGES=true` keeps images as `![alt](src)`, with absolute
+  addresses. Off by default: a page is its text. Links to `javascript:`, `data:`, `file:` and
+  other non-web addresses keep only their text, and such images are left out, unless
+  `SEEKRELAY_EXTRACT_UNSAFE_URLS=true`.
+- `ExtractedPage.description`, `ExtractedPage.outline` (every heading as `(level, text)`) and
+  `ExtractedPage.signals`: what the site says about the use of the page, as stated
+  (`robots.txt` result, `X-Robots-Tag`, `<meta name="robots">`, TDMRep header and tags).
+- `docs/EXTRACTION.md`: what a page contains, what is removed for safety and why, every
+  setting, robots.txt, safe fetching, failure codes and the fallback to Tavily. `docs/` and the
+  README now describe provider `local`.
+- Tests for hostile servers and hostile robots.txt files.
+
 ## [0.5.0a1] - 2026-12-14
 
 A pre-release of the own page extractor. `pip install seekrelay` keeps installing 0.4.1;
