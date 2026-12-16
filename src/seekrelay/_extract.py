@@ -49,6 +49,8 @@ from .providers.base import EXTRACT_FORMATS
 __all__ = [
     "DEFAULT_EXTRACT_TIMEOUT",
     "DEFAULT_MAX_PARALLEL",
+    "IMAGE_SCHEMES",
+    "LINK_SCHEMES",
     "MAX_SIGNAL_CHARS",
     "SIGNAL_META",
     "ExtractionError",
@@ -64,6 +66,10 @@ INTERSTITIAL_MAX_WORDS = 200
 SIGNAL_META = ("robots", "seekrelay", "tdm-reservation", "tdm-policy")
 """``<meta name=...>`` whose ``content`` goes into a page's signals: what the page says about
 crawlers (``robots``, our own token) and text and data mining (TDMRep)."""
+LINK_SCHEMES = frozenset({"http", "https", "mailto"})
+"""Schemes a link may keep its address with; any other link keeps only its text."""
+IMAGE_SCHEMES = frozenset({"http", "https"})
+"""Schemes an image may have; any other image is left out."""
 MAX_SIGNAL_CHARS = 1024  # one signal's value is cut to this length
 _MAX_SIGNAL_TAGS = 16  # tags of one name read at most
 
@@ -88,6 +94,8 @@ _XML_DECLARATION = re.compile(r"\A\s*<\?xml[^>]*\?>")
 _CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})\s?|(.))", re.S)
 _ALWAYS_HIDDEN = frozenset({"script", "style", "noscript", "template"})
+_URL_NOISE = re.compile(r"[\x00-\x20\x7f]")  # browsers drop these inside a URL's scheme
+_SCHEME = re.compile(r"([a-z][a-z0-9+.-]*):")
 _KEPT_SCRIPTS = frozenset({"application/ld+json"})  # page facts (date, title), never shown
 
 # Markers of a page that stands in for the content. Checked only when the visible text is short.
@@ -162,8 +170,24 @@ def decode_body(body: bytes, charset: str | None = None) -> str:
     raise ExtractionError("bad_encoding")
 
 
-def extract_text(page: FetchedPage, *, format: str = "markdown") -> PageText:
-    """Extract the visible main text of a fetched page. Blocking: run it off the event loop."""
+def extract_text(
+    page: FetchedPage,
+    *,
+    format: str = "markdown",
+    links: bool = True,
+    images: bool = True,
+    unsafe_urls: bool = False,
+) -> PageText:
+    """Extract the visible main text of a fetched page. Blocking: run it off the event loop.
+
+    With ``format="markdown"`` links stay as ``[text](url)`` and images as ``![alt](src)``,
+    their addresses made absolute against the page's final URL; ``links=False`` keeps the
+    text of a link only, ``images=False`` leaves images out. ``format="text"`` is plain text:
+    no links, no images. Hidden elements are always removed. Addresses that are no place on
+    the web (``javascript:``, ``data:`` and the like, see :data:`LINK_SCHEMES` and
+    :data:`IMAGE_SCHEMES`) are removed too, unless ``unsafe_urls=True``: markdown holding them
+    is dangerous to render.
+    """
     if format not in EXTRACT_FORMATS:
         raise ValueError("format must be 'markdown' or 'text'")
     html = decode_body(page.body, page.charset)
@@ -176,11 +200,16 @@ def extract_text(page: FetchedPage, *, format: str = "markdown") -> PageText:
     shown_instead = " ".join(_text_of(el) for el in tree.iter("noscript", "title"))
     _drop_hidden(tree)
     meta = _meta_signals(tree)
+    markdown = format == "markdown"
+    links = links and markdown
+    images = images and markdown
+    if not unsafe_urls:
+        _drop_unsafe_targets(tree, links=links, images=images)
     options = Extractor(
-        output_format="markdown" if format == "markdown" else "txt",
+        output_format="markdown" if markdown else "txt",
         comments=False,
-        links=False,
-        images=False,
+        links=links,
+        images=images,
         with_metadata=True,
         url=page.final_url,
     )
@@ -209,6 +238,9 @@ class TextExtractor:
         *,
         timeout: float = DEFAULT_EXTRACT_TIMEOUT,
         max_parallel: int = DEFAULT_MAX_PARALLEL,
+        links: bool = True,
+        images: bool = True,
+        unsafe_urls: bool = False,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -216,13 +248,15 @@ class TextExtractor:
             raise ValueError("max_parallel must be at least 1")
         self._timeout = timeout
         self._slots = asyncio.Semaphore(max_parallel)
+        self._options = {"links": links, "images": images, "unsafe_urls": unsafe_urls}
 
     async def extract(self, page: FetchedPage, *, format: str = "markdown") -> PageText:
         if format not in EXTRACT_FORMATS:
             raise ValueError("format must be 'markdown' or 'text'")
         try:
             return await asyncio.wait_for(
-                self._run(extract_text, page, format=format), self._timeout
+                self._run(extract_text, page, format=format, **self._options),
+                self._timeout,
             )
         except ExtractionError:
             raise
@@ -307,6 +341,34 @@ def _drop_hidden(tree: Any) -> None:
     for el in hidden:
         if el.getparent() is not None:
             el.drop_tree()  # keeps the text that follows the element
+
+
+def _drop_unsafe_targets(tree: Any, *, links: bool, images: bool) -> None:
+    """Strip what would turn into a dangerous address in the markdown.
+
+    A link whose scheme is not in :data:`LINK_SCHEMES` loses its ``href`` (its text stays); an
+    image whose scheme is not in :data:`IMAGE_SCHEMES` is removed. Browsers ignore tabs and
+    line breaks inside a scheme, so ``java&#9;script:`` counts as ``javascript:``.
+    """
+    if links:
+        for el in tree.iter("a"):
+            href = el.get("href")
+            if href is not None and not _scheme_allowed(href, LINK_SCHEMES):
+                del el.attrib["href"]
+    if images:
+        unsafe = [
+            el for el in tree.iter("img") if not _scheme_allowed(el.get("src") or "", IMAGE_SCHEMES)
+        ]
+        for el in unsafe:
+            if el.getparent() is not None:
+                el.drop_tree()
+
+
+def _scheme_allowed(address: str, schemes: frozenset[str]) -> bool:
+    """True for a relative address or one whose scheme is in ``schemes``."""
+    cleaned = _URL_NOISE.sub("", address).lower()
+    found = _SCHEME.match(cleaned)
+    return found is None or found.group(1) in schemes
 
 
 def _is_hidden(el: Any) -> bool:

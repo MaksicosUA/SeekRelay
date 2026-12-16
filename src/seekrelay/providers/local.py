@@ -81,6 +81,11 @@ class LocalProvider(SearchProvider):
         fallback_on: Failure codes for which a URL goes on to the next provider that can
             extract; ``None`` means :data:`~seekrelay._fallback.DEFAULT_FALLBACK_REASONS`, an
             empty collection turns it off. ``blocked_*`` and ``robots_*`` raise ``ValueError``.
+        links: In markdown, keep links as ``[text](url)``; ``False`` keeps their text only.
+        images: In markdown, keep images as ``![alt](src)``; ``False`` leaves them out.
+        unsafe_urls: Keep links and images whose address is no place on the web
+            (``javascript:``, ``data:``, ``file:`` ...); markdown holding them is dangerous to
+            render.
         respect_robots: Obey the robots.txt of every site a download touches; ``False``
             skips it.
         retry_429_wait: The longest ``Retry-After`` (seconds) of a 429 answer that is waited
@@ -105,6 +110,9 @@ class LocalProvider(SearchProvider):
         max_parallel: int = DEFAULT_MAX_PARALLEL_FETCHES,
         fallback_on: Collection[str] | None = None,
         retry_429_wait: float = DEFAULT_RETRY_429_WAIT,
+        links: bool = True,
+        images: bool = True,
+        unsafe_urls: bool = False,
         respect_robots: bool = True,
         fetcher: PageFetcher | None = None,
         extractor: TextExtractor | None = None,
@@ -135,7 +143,9 @@ class LocalProvider(SearchProvider):
             ports=ports,
             max_connections=max_parallel,
         )
-        self._extractor = extractor or TextExtractor(timeout=extract_timeout)
+        self._extractor = extractor or TextExtractor(
+            timeout=extract_timeout, links=links, images=images, unsafe_urls=unsafe_urls
+        )
         self._robots: RobotsChecker | None = None
         if respect_robots:
             self._robots = robots or RobotsChecker(self._fetcher)

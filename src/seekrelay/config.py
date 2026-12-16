@@ -14,6 +14,13 @@ Variables (all optional except at least one provider's credentials):
 ``SEEKRELAY_FETCH_RETRY_429``   ``local``: longest ``Retry-After`` in seconds (at most
                                 ``60``) waited out for one more try after a 429 answer;
                                 ``0`` turns it off. Default ``5``.
+``SEEKRELAY_EXTRACT_LINKS``     ``local``: keep links as ``[text](url)`` in markdown;
+                                ``false`` keeps their text only. Default ``true``.
+``SEEKRELAY_EXTRACT_IMAGES``    ``local``: keep images as ``![alt](src)`` in markdown;
+                                ``false`` leaves them out. Default ``true``.
+``SEEKRELAY_EXTRACT_UNSAFE_URLS`` ``local``: ``true`` keeps links and images with
+                                ``javascript:``, ``data:``, ``file:`` and other non-web
+                                addresses (dangerous to render). Default ``false``.
 ``SEEKRELAY_RESPECT_ROBOTS``    ``local``: obey each site's robots.txt (RFC 9309); ``false``
                                 skips it. Default ``true``.
 ``SEEKRELAY_EXTRACT_FALLBACK``  ``local``: failure codes for which a URL goes on to the next
@@ -318,6 +325,9 @@ def _fetch_settings(env: Mapping[str, str], common: Mapping[str, Any]) -> dict[s
         "max_parallel": common["max_concurrency"] or DEFAULT_LOCAL_PARALLEL,
         "retry_429_wait": float(retry_429),
         "respect_robots": _bool(env, "SEEKRELAY_RESPECT_ROBOTS", True),
+        "links": _bool(env, "SEEKRELAY_EXTRACT_LINKS", True),
+        "images": _bool(env, "SEEKRELAY_EXTRACT_IMAGES", True),
+        "unsafe_urls": _bool(env, "SEEKRELAY_EXTRACT_UNSAFE_URLS", False),
         "fallback_on": _fallback_reasons(env),
     }
 

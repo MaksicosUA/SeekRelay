@@ -189,18 +189,79 @@ def test_markdown_keeps_structure_and_text_does_not() -> None:
     assert "Deltas" in text
 
 
-def test_no_images_no_link_targets_no_metadata_header() -> None:
+def test_links_and_images_stay_as_on_the_page() -> None:
+    body = article(
+        '<p>See <a href="https://elsewhere.example/x">the map</a> and <a href="/local">ours</a> '
+        '<img src="https://tracker.example/p.png" alt="ALT-TEXT"> here.</p>'
+    )
+    content = extract_text(page(body)).content
+    assert "[the map](https://elsewhere.example/x)" in content
+    assert "[ours](https://news.example/local)" in content  # made absolute
+    assert "![ALT-TEXT](https://tracker.example/p.png)" in content
+    assert not content.startswith("---")
+    assert "fingerprint" not in content
+
+
+def test_links_and_images_can_be_turned_off() -> None:
     body = article(
         '<p>See <a href="https://elsewhere.example/x">the map</a> '
         '<img src="https://tracker.example/p.png" alt="ALT-TEXT"> here.</p>'
     )
-    content = extract_text(page(body)).content
+    content = extract_text(page(body), links=False, images=False).content
     assert "the map" in content
     assert "elsewhere.example" not in content
     assert "tracker.example" not in content
     assert "![" not in content
-    assert not content.startswith("---")
-    assert "fingerprint" not in content
+
+
+def test_plain_text_has_no_links_or_images() -> None:
+    body = article(
+        '<p>See <a href="https://elsewhere.example/x">the map</a> '
+        '<img src="https://tracker.example/p.png" alt="ALT-TEXT"> here.</p>'
+    )
+    content = extract_text(page(body), format="text").content
+    assert "the map" in content
+    assert "](" not in content
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        " javascript:alert(1)",
+        "java&#9;script:alert(1)",
+        "java&#10;script:alert(1)",
+        "vbscript:msgbox(1)",
+        "data:text/html,<b>x</b>",
+        "file:///etc/passwd",
+    ],
+)
+def test_links_to_no_place_on_the_web_keep_only_their_text(href: str) -> None:
+    content = extract_text(page(article(f'<p>Click <a href="{href}">here please</a> now.</p>')))
+    assert "here please" in content.content
+    assert "script" not in content.content.lower()
+    assert "data:" not in content.content and "file:" not in content.content
+
+
+@pytest.mark.parametrize(
+    "src", ["javascript:alert(1)", "data:image/png;base64,AAAA", "file:///x.png"]
+)
+def test_images_from_no_place_on_the_web_are_left_out(src: str) -> None:
+    content = extract_text(page(article(f'<p>Look <img src="{src}" alt="PIC"> there.</p>'))).content
+    assert "PIC" not in content
+    assert src.split(":")[0] not in content
+
+
+def test_mailto_links_stay() -> None:
+    content = extract_text(page(article('<p>Write <a href="mailto:a@b.example">to us</a>.</p>')))
+    assert "[to us](mailto:a@b.example)" in content.content
+
+
+def test_unsafe_addresses_can_be_kept_on_request() -> None:
+    body = article('<p>Click <a href="javascript:alert(1)">here please</a> now.</p>')
+    content = extract_text(page(body), unsafe_urls=True).content
+    assert "javascript:alert(1)" in content
 
 
 def test_title_and_date() -> None:
@@ -299,7 +360,7 @@ async def test_extractor_passes_extraction_errors_through() -> None:
 async def test_extractor_turns_parser_bugs_into_extract_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def broken(page: FetchedPage, *, format: str) -> PageText:
+    def broken(page: FetchedPage, *, format: str, **options: object) -> PageText:
         raise RecursionError("maximum recursion depth exceeded at " + page.url)
 
     monkeypatch.setattr(_extract, "extract_text", broken)
@@ -315,7 +376,7 @@ async def test_a_hung_parse_times_out_and_keeps_its_slot(monkeypatch: pytest.Mon
     started = threading.Event()
     calls: list[str] = []
 
-    def slow(page: FetchedPage, *, format: str) -> PageText:
+    def slow(page: FetchedPage, *, format: str, **options: object) -> PageText:
         calls.append(page.url)
         started.set()
         release.wait(5)
@@ -337,14 +398,14 @@ async def test_a_hung_parse_times_out_and_keeps_its_slot(monkeypatch: pytest.Mon
         await asyncio.sleep(0.01)
         if not extractor._slots.locked():
             break
-    monkeypatch.setattr(_extract, "extract_text", lambda page, *, format: PageText("ok"))
+    monkeypatch.setattr(_extract, "extract_text", lambda page, *, format, **options: PageText("ok"))
     assert (await extractor.extract(page(article("")))).content == "ok"
 
 
 async def test_extractor_threads_are_daemons(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[bool] = []
 
-    def record(page: FetchedPage, *, format: str) -> PageText:
+    def record(page: FetchedPage, *, format: str, **options: object) -> PageText:
         seen.append(threading.current_thread().daemon)
         return PageText(content="x")
 

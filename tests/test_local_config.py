@@ -243,3 +243,35 @@ def test_bad_retry_429_settings_name_the_variable_not_the_value(
 def test_a_never_forwarded_reason_stops_the_configuration(with_extra: None) -> None:
     with pytest.raises(ConfigurationError, match="never sent"):
         build_providers_from_env({"SEEKRELAY_EXTRACT_FALLBACK": "blocked_address"})
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, {"links": True, "images": True, "unsafe_urls": False}),
+        (
+            {
+                "SEEKRELAY_EXTRACT_LINKS": "false",
+                "SEEKRELAY_EXTRACT_IMAGES": "no",
+                "SEEKRELAY_EXTRACT_UNSAFE_URLS": "true",
+            },
+            {"links": False, "images": False, "unsafe_urls": True},
+        ),
+    ],
+)
+async def test_markdown_settings_reach_the_extractor(
+    with_extra: None, env: dict[str, str], expected: dict[str, bool]
+) -> None:
+    (local,) = build_providers_from_env(env)
+    assert local._extractor._options == expected  # type: ignore[attr-defined]
+    await local.aclose()
+
+
+@pytest.mark.parametrize(
+    "name", ["SEEKRELAY_EXTRACT_LINKS", "SEEKRELAY_EXTRACT_IMAGES", "SEEKRELAY_EXTRACT_UNSAFE_URLS"]
+)
+def test_bad_markdown_settings_name_the_variable_not_the_value(with_extra: None, name: str) -> None:
+    with pytest.raises(ConfigurationError) as info:
+        build_providers_from_env({name: "maybe-secret"})
+    assert name in str(info.value)
+    assert "maybe-secret" not in str(info.value)
