@@ -99,3 +99,35 @@ def test_hostile_input_stays_fast(text: str) -> None:
     started = time.perf_counter()
     g.redact(text)
     assert time.perf_counter() - started < 2
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Numbers in a web address are ids, dates and file names.
+        (
+            "[Report](https://ex.example/news/2024-01-15-123456) and https://w.example/web/20120509123456/x",
+            "[Report](https://ex.example/news/2024-01-15-123456) and https://w.example/web/20120509123456/x",
+        ),
+        ("ISBN 978-0-19-512345-6, ISBN: 0-19-512345-X, ISSN 1234-5678", None),
+        ("Notes 1 2 3 4 5 6 7 8 9 10 11 12", None),
+        ("May 19 20 21 22 23 24 25 26 27 28", None),
+        # A phone in the text next to them is still masked, as is a phone link.
+        (
+            "https://ex.example/1234567890 call +380 44 123 4567",
+            "https://ex.example/1234567890 call [PHONE]",
+        ),
+        ("[Call](tel:+380441234567)", "[Call](tel:[PHONE])"),
+        ("8 800 555 35 35 or 01 23 45 67 89", "[PHONE] or [PHONE]"),
+        # Cards in a page: in one piece or in groups of four.
+        ("4111 1111 1111 1111 and 4111111111111111", "[CARD] and [CARD]"),
+    ],
+)
+def test_numbers_that_only_look_like_personal_data_stay(text: str, expected: str | None) -> None:
+    assert PIIGuard(detect_phones=True).redact(text) == (text if expected is None else expected)
+
+
+def test_a_query_is_still_checked_for_spaced_out_card_digits() -> None:
+    spaced = "4 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    assert PIIGuard().scan(spaced) == ["payment_card"]
+    assert PIIGuard().redact(spaced) == spaced  # in a page such a run is a list of numbers

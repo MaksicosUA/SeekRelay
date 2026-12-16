@@ -48,6 +48,7 @@ Design choices:
 from __future__ import annotations
 
 import base64
+import bisect
 import re
 import unicodedata
 from collections.abc import Callable, Iterator
@@ -134,6 +135,9 @@ _IBAN_MIN_DIGITS = 10
 # worse: the tail of a long list of years would match on its own.
 # A dot after the number ends a sentence; a dot with more after it makes a version or an address.
 _PHONE_RE = re.compile(r"(?<![\w+.])\+?\d[\d ()-]{7,}\d(?!\w|\.\w)")
+_PHONE_GROUP_SPLIT_RE = re.compile(r"[ ()-]+")
+_BOOK_NUMBER_BEFORE_RE = re.compile(r"\b(?:ISBN|ISSN)(?:-1[03])?:?[ \xa0]?\Z", re.IGNORECASE)
+_WORD_RE = re.compile(r"\S+")
 
 _TAX_ID_WEIGHTS = (-1, 5, 7, 9, 4, 6, 10, 5, 7)
 _TEN_DIGITS_RE = re.compile(r"(?<!\d)\d{10}(?!\d)")
@@ -760,10 +764,51 @@ def _email_spans(text: str) -> Iterator[tuple[int, int]]:
         at = plain.find("@", at + 1)
 
 
+def _page_card_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Card numbers as a page writes them: in one piece or in groups of four or more digits.
+
+    A query is checked for any spacing, as spacing digits is a way to slip a number through;
+    in a page, short groups are lists of numbers and days of a month.
+    """
+    for start, end in _card_spans(text):
+        groups = _DIGIT_SEPARATOR_RE.split(text[start:end])[0::2]
+        if len(groups) == 1 or len(groups[0]) >= 4:
+            yield start, end
+
+
 def _phone_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Phone numbers in text, not numbers that only look like one.
+
+    Left alone: numbers inside a web address (``https://...``: ids, dates, file names), an ISBN
+    or ISSN, and runs with more than one group of a single digit (lists such as ``1 2 3 4 5``).
+    """
+    addresses: list[tuple[int, int]] | None = None
     for match in _PHONE_RE.finditer(text):
-        if 9 <= len(re.sub(r"\D", "", match.group())) <= 15:
-            yield match.span()
+        number = match.group()
+        if not 9 <= len(re.sub(r"\D", "", number)) <= 15:
+            continue
+        if sum(len(group) == 1 for group in _PHONE_GROUP_SPLIT_RE.split(number.lstrip("+("))) > 1:
+            continue
+        start = match.start()
+        if _BOOK_NUMBER_BEFORE_RE.search(text, max(start - 12, 0), start):
+            continue
+        if addresses is None:
+            addresses = _web_addresses(text)
+        if addresses and _inside(addresses, start):
+            continue
+        yield match.span()
+
+
+def _web_addresses(text: str) -> list[tuple[int, int]]:
+    """Spans of the words of ``text`` that hold ``://``, in order. Linear in the text."""
+    if "://" not in text:
+        return []
+    return [m.span() for m in _WORD_RE.finditer(text) if "://" in m.group()]
+
+
+def _inside(spans: list[tuple[int, int]], position: int) -> bool:
+    index = bisect.bisect_left(spans, (position + 1,)) - 1  # the last span starting at or before
+    return index >= 0 and spans[index][0] <= position < spans[index][1]
 
 
 def _tax_id_spans(text: str) -> Iterator[tuple[int, int]]:
@@ -803,7 +848,7 @@ def _secret_spans(text: str) -> Iterator[tuple[int, int]]:
 
 _REDACTIONS: tuple[tuple[str, str, Callable[[str], Iterator[tuple[int, int]]]], ...] = (
     ("detect_secrets", "[SECRET]", _secret_spans),
-    ("detect_cards", "[CARD]", _card_spans),
+    ("detect_cards", "[CARD]", _page_card_spans),
     ("detect_ibans", "[IBAN]", _iban_spans),
     ("detect_emails", "[EMAIL]", _email_spans),
     ("detect_tax_ids", "[TAX_ID]", _tax_id_spans),
@@ -905,7 +950,10 @@ class PIIGuard:
         kinds this guard detects. The rules run on the text as it is, after invisible
         characters are removed (they are removed from the result too), not on the normalised
         and decoded forms :meth:`scan` also reads: encoded or full-width spellings stay. Of an
-        assignment such as ``password=...`` only the value is replaced. Linear in the text.
+        assignment such as ``password=...`` only the value is replaced. Numbers that only look
+        like a phone or a card stay: inside a web address, an ISBN or ISSN, lists of short
+        groups (see ``docs/EXTRACTION.md``), so :meth:`scan` may still find them. Linear in the
+        text.
         """
         text = strip_invisible(text)
         found: list[tuple[int, int, int]] = []

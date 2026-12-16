@@ -214,22 +214,33 @@ Write to [EMAIL] or call [PHONE]. Card for donations: [CARD].
 The rules are those of the PII guard for queries ([SECURITY.md](SECURITY.md#pii-guard-details)),
 applied to the text as it is, after invisible characters are removed from it (they could split
 an address so that no rule sees it). An e-mail address is replaced whole, domain included; of a
-`password=...` only the value is.
+`password=...` only the value is. Numbers that only look like a phone or a card stay:
+
+- numbers inside a web address (`https://...`: ids, dates, file names), while a `tel:` link and
+  an e-mail address or a secret in an address are masked;
+- an ISBN or ISSN;
+- a run with more than one group of a single digit (`1 2 3 4 5`);
+- a card number in groups shorter than four digits (`19 20 21 22`); the query guard reads such
+  groups as a card.
+
+On 14 public pages (Wikipedia, documentation, news) with links and images on, these rules left
+one number range (`30000-35000`) masked as a phone, where the query rules masked 284 numbers.
 
 What the masking does not do:
 
 - names, postal addresses, passport and other ID numbers are not found;
 - spellings that only the query guard's normalisation reveals stay: `info [at] example [dot] com`
   with spaces, full-width digits, percent-encoded or base64-encoded values;
-- the phone rule also takes some long numbers for phones (a row of years, an order number), and
-  a number that passes a card check is masked as `[CARD]`;
+- the phone rule still takes some long numbers for phones (a number range, an order number), and
+  a number in one piece that passes a card check is masked as `[CARD]`;
 - `content_sha256` is the hash of the masked text.
 
 The masking is linear in the text: about 25 ms for a long article (45,000 characters) and
 250 ms for 500 KB of text; large pages are masked outside the event loop. An entry of a shared
 cache file (`cache_path`) written without masking is masked when it is read.
 `PIIGuard(detect_phones=True).redact(text)` masks any text the same way (`PIIGuard().redact`
-leaves phone numbers, like the query guard).
+leaves phone numbers, like the query guard). `scan` may still find a kind in masked text: it
+also reads the numbers listed above.
 
 ## robots.txt
 
