@@ -34,7 +34,8 @@ out of quota.
 - **Personal data stays in the process.** The PII guard is on by default and refuses queries,
   domain filters and URLs with e-mails, card numbers, IBANs or secrets before any request.
 - **Output that is safe to give a model.** `to_llm_context()` removes invisible characters,
-  escapes all web text and marks it as untrusted.
+  escapes all web text, turns markdown images into `[image: alt]` and links into
+  `text (url)`, and marks it all as untrusted.
 - **The agent keeps working.** Retries for passing errors, a paused provider after a used-up
   quota or a bad key, the next provider in your order, and a time budget for the whole call.
 - **The budget is under control.** Monthly quotas per provider, a calls-per-minute cap and a
@@ -309,8 +310,7 @@ src/seekrelay/
   providers' documentation (October and November 2026). SearXNG, Tavily and Exa have also
   been checked live.
 - `local` reads static HTML only (no JavaScript); text hidden by external style sheets stays
-  in the text. `to_llm_context()` does not yet strip markdown images and links, which matters
-  only if you switch them on ([docs/EXTRACTION.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/EXTRACTION.md#limitations)).
+  in the text ([docs/EXTRACTION.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/EXTRACTION.md#limitations)).
 - The counters and the rate limit are per-process and in-memory. The cache and the quota
   counts are too, unless `cache_path` names a file; quota counts are the relay's own
   estimate (`sync_quotas()` raises it to Tavily's number when that is higher).

@@ -146,9 +146,44 @@ text = re.sub(r"(?<!!)\[([^\]]*)\]\([^)]*\)", r"\1", text)  # links to their tex
 
 Simpler still is to set the switch in the configuration and get the text you want directly.
 
-`to_llm_context()` does not yet remove markdown images or rewrite links (planned). If you turn
-images or links on and show a model's output in an interface that renders markdown, remove
-images first: a rendered image is fetched, and a page can make its address carry data.
+## Text for a model: `to_llm_context()`
+
+`content` stays exactly as described above. The text that `to_llm_context()` gives a model
+is changed further, for pages from any provider (Tavily's markdown has links and images
+too) and for search results (`snippet`, `raw_content`, Tavily's `answer` and titles):
+
+- **Images** become `[image: alt]` (`[image]` without alt text). A model can copy
+  `![x](https://site/?q=secret)` into its answer, and an interface that renders markdown
+  fetches the image by itself and sends the data in its address. Without the address there
+  is nothing to fetch; the alt text keeps what the image shows.
+- **Links** become `text (url)`, with the URL percent-encoded like every other URL in the
+  block. A link can no longer hide its address behind harmless text, and a rendered answer
+  shows where it leads.
+- What still looks like markdown after this, for example a link nested deeper than the
+  rules read, is broken up so that it does not render: `![` becomes `! [` (unless images are
+  kept) and `](` becomes `] (` (unless links are kept).
+
+Settings, for the library and the CLI (`--format llm`):
+
+| Setting | Default | Values |
+|---|---|---|
+| `SEEKRELAY_LLM_IMAGES` | `false` | `true` keeps images as `![alt](src)` |
+| `SEEKRELAY_LLM_LINKS` | `rewrite` | `rewrite`: `text (url)`; `text`: the link text only; `keep`: `[text](url)` as it came |
+
+With `text`, an e-mail or phone link still shows its address, because it is the information
+itself: `[Write to us](mailto:info@example.com)` becomes `Write to us (info@example.com)`,
+`[Call](tel:+380441234567)` becomes `Call (+380441234567)`. Other addresses are dropped.
+
+The same choice per call: `response.to_llm_context(images=True, links="text")`. An argument
+that is not given takes the value from the configuration of the `SeekRelay` that returned the
+response (`SeekRelay.from_env()`, `SeekRelay(llm_images=, llm_links=)`), else the defaults.
+
+Only the text that reaches the model is rewritten, at most `max_chars_per_page` characters of
+each page, so a large page costs no more time than a small one. Everything else in the block
+stays: invisible characters removed, lookalikes made ASCII, all text escaped, the whole block
+marked untrusted ([SECURITY.md](SECURITY.md#prompt-injection-guidance-for-agent-builders)).
+`images=True` or `links="keep"` are for interfaces that do not render markdown, or for your
+own processing; do not render such text.
 
 ## robots.txt
 

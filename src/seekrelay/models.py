@@ -24,6 +24,7 @@ from .errors import InvalidQueryError, ProviderError, QueryTypeError
 _E = TypeVar("_E", bound=Enum)
 
 __all__ = [
+    "LLM_LINK_MODES",
     "MAX_EXTRACT_URLS",
     "MAX_QUERY_LENGTH",
     "MAX_RESULTS_LIMIT",
@@ -31,6 +32,7 @@ __all__ = [
     "ExtractResponse",
     "ExtractedPage",
     "FailedExtraction",
+    "LLMOptions",
     "ProviderAttempt",
     "SearchDepth",
     "SearchQuery",
@@ -94,6 +96,23 @@ _LOOKALIKES = str.maketrans(
 _MAX_ATTR_CHARS = 1000
 # All ASCII that may appear in a URL as it is. % stays, so that existing escapes are not doubled.
 _URL_SAFE_CHARS = "%/:=&?~#+!$,;'@()*[]"
+# Markdown links and images in text for a model (to_llm_context). Every part has a fixed bound
+# and the alternatives start with different characters, so a match never backtracks far: the
+# work stays linear in the text. One level of brackets in the text (an image inside a link) and
+# of parentheses in a bare URL (Wikipedia titles) is read; deeper nesting is broken up later.
+_MD_LINK_RE = re.compile(
+    r"(!?)\[((?:[^\[\]\n]|\[[^\[\]\n]{0,200}\]){0,1000})\]"
+    r"\([ \t]*(?:<([^<>\n]{0,4096})>|((?:[^\s()<>]|\([^\s()<>]{0,500}\)){1,4096}))"
+    r"""(?:[ \t]+(?:"[^"\n]{0,500}"|'[^'\n]{0,500}'|\([^()\n]{0,500}\)))?[ \t]*\)"""
+)
+# A reference definition "[ref]: url" makes "[text][ref]" a link.
+_MD_DEFINITION_RE = re.compile(r"(?m)^( {0,3}\[[^\[\]\n]{1,999}\]):")
+# Text read past the limit, so that a link that starts before the cut is still whole.
+_MD_MARGIN = 8192
+# Links whose address is the information itself: shown even with links="text".
+_CONTACT_SCHEMES = ("mailto", "tel")
+LLM_LINK_MODES = ("rewrite", "text", "keep")
+"""What ``to_llm_context(links=)`` takes: ``text (url)``, the text only, or the link as it came."""
 # What a host is made of once it is in ASCII. Anything else can mean two different hosts.
 _PLAIN_HOST_RE = re.compile(r"[a-z0-9._:-]+")
 # In the authority a browser reads a backslash as a slash, and urlsplit drops TAB, CR and LF.
@@ -310,25 +329,111 @@ def canonical_url(url: str) -> str:
     return urlunsplit((parts.scheme.lower(), host, path, query, ""))
 
 
-def _prepare_text(value: str, limit: int = 0) -> str:
+@dataclass(frozen=True, slots=True)
+class LLMOptions:
+    """How ``to_llm_context()`` shows markdown images and links (EXTRACTION.md).
+
+    ``images=False`` turns ``![alt](src)`` into ``[image: alt]``. ``links`` is one of
+    :data:`LLM_LINK_MODES`: ``"rewrite"`` gives ``text (url)``, ``"text"`` the text only (and
+    the address of ``mailto:``/``tel:`` links), ``"keep"`` leaves ``[text](url)``.
+    """
+
+    images: bool = False
+    links: str = "rewrite"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.images, bool):
+            raise TypeError("images must be a bool")
+        if self.links not in LLM_LINK_MODES:
+            raise ValueError(f"links must be one of: {', '.join(LLM_LINK_MODES)}")
+
+    @property
+    def changes_text(self) -> bool:
+        return not self.images or self.links != "keep"
+
+
+def _resolve_options(
+    defaults: LLMOptions | None, images: bool | None, links: str | None
+) -> LLMOptions:
+    base = defaults or LLMOptions()
+    return LLMOptions(
+        images=base.images if images is None else images,
+        links=base.links if links is None else links,
+    )
+
+
+def _quote_url(url: str) -> str:
+    """The URL as :func:`_escape_url` shows it, before HTML escaping and the length limit."""
+    return quote(_with_ascii_host(url), safe=_URL_SAFE_CHARS, errors="surrogatepass")
+
+
+def _rewrite_markdown(text: str, options: LLMOptions) -> str:
+    """Show markdown images and links as ``options`` asks; break up what is left.
+
+    Runs on text whose invisible characters are already removed, so a zero-width character
+    cannot hide a link from the pattern. Linear: see ``_MD_LINK_RE``.
+    """
+    if not options.changes_text:
+        return text
+
+    def replace(match: re.Match[str]) -> str:
+        bang, label, wrapped, bare = match.groups()
+        if bang and options.images:
+            return match.group(0)
+        if bang:
+            alt = " ".join(label.split())
+            return f"[image: {alt}]" if alt else "[image]"
+        # The text of a link can hold an image (a linked logo); its brackets hold no more links.
+        inner = _MD_LINK_RE.sub(replace, label) if "](" in label else label
+        if options.links == "keep":
+            return f"[{inner}]{match.group(0)[len(label) + 2 :]}"
+        url = (wrapped if wrapped is not None else bare).strip()
+        inner = inner.strip()
+        if options.links == "text":
+            scheme, colon, rest = url.partition(":")
+            if not (colon and scheme.strip().lower() in _CONTACT_SCHEMES):
+                return inner
+            address = rest.partition("?")[0].strip()
+            if not address or address == inner:
+                return inner or address
+            return f"{inner} ({address})" if inner else address
+        quoted = _quote_url(url)
+        return f"{inner} ({quoted})" if inner else quoted
+
+    text = _MD_LINK_RE.sub(replace, text)
+    # Whatever still reads as markdown: nested deeper than the pattern reads, an address over
+    # its limits, or a link the rewriting itself put next to a parenthesis.
+    if not options.images:
+        text = text.replace("![", "! [")
+    if options.links != "keep":
+        text = _MD_DEFINITION_RE.sub(r"\1 :", text.replace("](", "] ("))
+    return text
+
+
+def _prepare_text(value: str, limit: int = 0, options: LLMOptions | None = None) -> str:
     """Remove invisible characters and make lookalikes ASCII, so ``html.escape`` can see them.
 
-    Truncate and escape only after this: the table can make text longer. ``limit`` is the
-    length the text will be cut to, so the table never runs on more than can be shown.
+    With ``options``, markdown images and links are rewritten in between. Truncate and escape
+    only after this: the table can make text longer. ``limit`` is the length the text will be
+    cut to, so the rewriting and the table never run on more than can be shown.
     """
     text = strip_invisible(value)
+    if options is not None and options.changes_text:
+        if limit > 0:
+            text = text[: limit + _MD_MARGIN]
+        text = _rewrite_markdown(text, options)
     if limit > 0:
         # One character over the limit, so that _truncate still marks the text as cut.
         text = text[: limit + 1]
     return text.translate(_LOOKALIKES)
 
 
-def _escape_text(value: str, limit: int) -> str:
-    return html.escape(_truncate(_prepare_text(value, limit), limit), quote=False)
+def _escape_text(value: str, limit: int, options: LLMOptions | None = None) -> str:
+    return html.escape(_truncate(_prepare_text(value, limit, options), limit), quote=False)
 
 
-def _escape_attr(value: str) -> str:
-    text = " ".join(_prepare_text(value, _MAX_ATTR_CHARS).split())
+def _escape_attr(value: str, options: LLMOptions | None = None) -> str:
+    text = " ".join(_prepare_text(value, _MAX_ATTR_CHARS, options).split())
     return html.escape(_truncate(text, _MAX_ATTR_CHARS), quote=True)
 
 
@@ -646,6 +751,8 @@ class SearchResponse:
     request_id: str | None = None
     from_cache: bool = False
     attempts: tuple[ProviderAttempt, ...] = field(default_factory=tuple)
+    llm_options: LLMOptions | None = field(default=None, repr=False, compare=False)
+    """Defaults for :meth:`to_llm_context`, set by the relay from its configuration."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -694,6 +801,8 @@ class SearchResponse:
         *,
         max_chars_per_result: int = 1500,
         use_raw_content: bool = False,
+        images: bool | None = None,
+        links: str | None = None,
     ) -> str:
         """Render the results as a delimited block that is safe to paste into a prompt.
 
@@ -706,9 +815,14 @@ class SearchResponse:
         filter checked and nothing is lost. The provider's own ``answer`` (Tavily) is included
         as untrusted too, because it is generated from the same web content.
 
+        Markdown images become ``[image: alt]`` and links ``text (url)``, unless ``images`` /
+        ``links`` (see :class:`LLMOptions`) say otherwise; not given, they come from
+        :attr:`llm_options`, else the defaults. A renderer would fetch an image by itself.
+
         ``max_chars_per_result`` counts text before escaping, so the escaped text can be
         longer. Attributes have a fixed limit of 1000 characters, URLs of :data:`MAX_URL_LENGTH`.
         """
+        options = _resolve_options(self.llm_options, images, links)
         lines = [
             f'<web_search_results query="{_escape_attr(self.query.text)}" '
             f'provider="{_escape_attr(self.provider)}">',
@@ -718,18 +832,18 @@ class SearchResponse:
             lines.append(_BACKUP_NOTICE)
         if self.answer:
             lines.append("<provider_answer>")
-            lines.append(_escape_text(self.answer, max_chars_per_result))
+            lines.append(_escape_text(self.answer, max_chars_per_result, options))
             lines.append("</provider_answer>")
         for index, result in enumerate(self.results, start=1):
             body = result.raw_content if use_raw_content and result.raw_content else result.snippet
             attrs = (
                 f'index="{index}" url="{_escape_url(result.url)}" '
-                f'title="{_escape_attr(result.title)}"'
+                f'title="{_escape_attr(result.title, options)}"'
             )
             if result.published_at:
                 attrs += f' published="{_escape_attr(str(result.published_at))}"'
             lines.append(f"<result {attrs}>")
-            lines.append(_escape_text(body, max_chars_per_result))
+            lines.append(_escape_text(body, max_chars_per_result, options))
             lines.append("</result>")
         if not self.results:
             lines.append("<no_results/>")
@@ -806,6 +920,8 @@ class ExtractResponse:
     attempts: tuple[ProviderAttempt, ...] = field(default_factory=tuple)
     providers: tuple[str, ...] = field(default_factory=tuple)
     batch_error: ProviderError | None = field(default=None, repr=False, compare=False)
+    llm_options: LLMOptions | None = field(default=None, repr=False, compare=False)
+    """Defaults for :meth:`to_llm_context`, set by the relay from its configuration."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -817,23 +933,32 @@ class ExtractResponse:
             "failed": [f.to_dict() for f in self.failed],
         }
 
-    def to_llm_context(self, *, max_chars_per_page: int = 8000) -> str:
+    def to_llm_context(
+        self,
+        *,
+        max_chars_per_page: int = 8000,
+        images: bool | None = None,
+        links: str | None = None,
+    ) -> str:
         """Render the pages as a delimited block that is safe to paste into a prompt.
 
         Same rules as :meth:`SearchResponse.to_llm_context`: all web text is HTML-escaped after
         invisible characters are removed and an exact table has mapped the symbols and brackets
         that read as ``<``, ``>``, ``&`` or a quote to ASCII. URLs are percent-encoded instead
-        of cleaned, so the model reads each URL as it was returned and nothing is lost.
+        of cleaned, so the model reads each URL as it was returned and nothing is lost. Markdown
+        images and links are shown as ``images`` / ``links`` say (:class:`LLMOptions`; not
+        given: :attr:`llm_options`, else ``[image: alt]`` and ``text (url)``).
 
         ``max_chars_per_page`` counts text before escaping, so the escaped text can be longer.
         Attributes have a fixed limit of 1000 characters, URLs of :data:`MAX_URL_LENGTH`.
         """
+        options = _resolve_options(self.llm_options, images, links)
         lines = [f'<web_pages provider="{_escape_attr(self.provider)}">', _UNTRUSTED_NOTICE]
         if self.attempts or len(self.providers) > 1:
             lines.append(_EXTRACT_BACKUP_NOTICE)
         for page in self.pages:
             lines.append(f'<page url="{_escape_url(page.url)}">')
-            lines.append(_escape_text(page.content, max_chars_per_page))
+            lines.append(_escape_text(page.content, max_chars_per_page, options))
             lines.append("</page>")
         for failure in self.failed:
             lines.append(

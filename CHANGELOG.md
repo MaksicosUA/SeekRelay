@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `to_llm_context()` no longer passes markdown images and links to a model as they came, for
+  pages from any provider and for search results: an image becomes `[image: alt]`, so a
+  renderer has nothing to fetch, and a link becomes `text (url)` with the URL percent-encoded.
+  Markdown left after that is broken up (`![` -> `! [`, `](` -> `] (`). `SEEKRELAY_LLM_IMAGES`
+  (`false`) and `SEEKRELAY_LLM_LINKS` (`rewrite`, `text`, `keep`), also
+  `SeekRelay(llm_images=, llm_links=)`, `to_llm_context(images=, links=)` and the CLI flags
+  `--llm-images` and `--llm-links`. With `text`, `mailto:` and `tel:` links keep their address.
 - robots.txt for provider `local`, on by default (`SEEKRELAY_RESPECT_ROBOTS`,
   `LocalProvider(respect_robots=)`), as RFC 9309 describes: the file is fetched through the
   same guarded fetcher as the pages (at most 500 KiB), the group for `seekrelay` or else `*`

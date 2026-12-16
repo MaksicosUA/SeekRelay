@@ -19,6 +19,8 @@ and `from_env(**overrides)` win over the environment.
 | `SEEKRELAY_EXTRACT_LINKS` | `false` | `local`: `true` keeps links as `[text](url)` in markdown; otherwise a link keeps its text |
 | `SEEKRELAY_EXTRACT_IMAGES` | `false` | `local`: `true` keeps images as `![alt](src)` in markdown; otherwise they are left out |
 | `SEEKRELAY_EXTRACT_UNSAFE_URLS` | `false` | `local`: `true` keeps links and images with `javascript:`, `data:`, `file:` and other non-web addresses (dangerous to render) |
+| `SEEKRELAY_LLM_IMAGES` | `false` | `to_llm_context()` and `--format llm`: `true` keeps markdown images as `![alt](src)`; by default they become `[image: alt]` ([EXTRACTION.md](EXTRACTION.md#text-for-a-model-to_llm_context)) |
+| `SEEKRELAY_LLM_LINKS` | `rewrite` | `to_llm_context()` and `--format llm`: `rewrite` turns links into `text (url)`, `text` keeps the text only (and the address of `mailto:`/`tel:` links), `keep` leaves `[text](url)` |
 | `TAVILY_API_KEY` | - | Enables Tavily |
 | `TAVILY_INCLUDE_ANSWER` | `false` | Ask Tavily for a short generated answer (`response.answer`) |
 | `BRAVE_API_KEY` | - | Enables Brave. `BRAVE_SEARCH_API_KEY` is accepted as an alias |
@@ -107,6 +109,8 @@ code `2`, as it does `--env-file ""`.
 | `cache_path` | `None` | A SQLite file for the search cache and the quota counts. The file cache follows `cache_ttl` and `cache_max_bytes` (oldest entries go first, by the exact size of the stored JSON) and is checked after the memory cache; an entry is served only within the reading relay's own `cache_ttl`, whoever wrote it. Quota counts are kept even without `cache_ttl`. A file that cannot be used is reported once and the relay goes on without it. Processes that share the file must run on one machine: SQLite's WAL mode, which it uses, does not work over a network file system. With `quotas`, the constructor reads the counts from the file on the calling thread: usually in well under a millisecond, but up to 2 s while another process is creating the file, so build the relay once at start-up, not per request |
 | `quotas` | `None` | Credits per month by provider name, e.g. `{"tavily": 1000, "exa": 1400}`; see [MONITORING.md](MONITORING.md#credits-and-monthly-quotas) |
 | `quota_reset_day` | `1` | Day of the month (1-28, 00:00 UTC) the quotas start over. Processes sharing `cache_path` need the same day; with different days each one starts the count over whenever another one writes (a `WARNING` says so once) |
+| `llm_images` | `False` | Default for `to_llm_context(images=)` of the responses this relay returns: `True` keeps markdown images, `False` turns them into `[image: alt]` (`SEEKRELAY_LLM_IMAGES`) |
+| `llm_links` | `"rewrite"` | Default for `to_llm_context(links=)`: `"rewrite"`, `"text"` or `"keep"` (`SEEKRELAY_LLM_LINKS`) |
 | `quota_stop` | `True` | Skip a provider whose quota is used up until the next period; `False` only counts and warns |
 
 ### `RetryPolicy`

@@ -67,6 +67,7 @@ from .models import (
     ExtractedPage,
     ExtractResponse,
     FailedExtraction,
+    LLMOptions,
     ProviderAttempt,
     SearchQuery,
     SearchResponse,
@@ -240,6 +241,9 @@ class SeekRelay:
             over. Set it to the day your plan renews.
         quota_stop: Skip a provider whose quota is used up until the next period, so the
             next one answers (default). ``False`` only counts and warns.
+        llm_images, llm_links: Defaults for ``to_llm_context(images=, links=)`` of the
+            responses this relay returns (:class:`LLMOptions`): images become
+            ``[image: alt]`` and links ``text (url)`` unless set otherwise.
         sleep, clock, wall_clock: Injection points for tests.
 
     Use either the async API (``await search(...)``) or the sync API
@@ -265,6 +269,8 @@ class SeekRelay:
         quotas: Mapping[str, float] | None = None,
         quota_reset_day: int = 1,
         quota_stop: bool = True,
+        llm_images: bool = False,
+        llm_links: str = "rewrite",
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -288,6 +294,7 @@ class SeekRelay:
         if unknown:
             raise ConfigurationError(f"Quotas for unknown providers: {', '.join(unknown)}")
 
+        self._llm_options = LLMOptions(images=llm_images, links=llm_links)
         self._providers = providers
         self._retry = retry or RetryPolicy()
         self._cache: TTLCache[SearchResponse] | None = (
@@ -528,6 +535,7 @@ class SeekRelay:
                     latency_ms=0.0,
                     from_cache=True,
                 )
+                hit.llm_options = self._llm_options
                 return hit
 
         capable = [p for p in self._providers if p.supports_search]
@@ -585,6 +593,7 @@ class SeekRelay:
                 results=len(response.results),
                 latency_ms=response.latency_ms,
             )
+            response.llm_options = self._llm_options
             return response
 
         if empty_response is not None:
@@ -596,6 +605,7 @@ class SeekRelay:
                 results=0,
                 latency_ms=empty_response.latency_ms,
             )
+            empty_response.llm_options = self._llm_options
             return empty_response
         raise self._all_failed("search", attempts)
 
@@ -738,6 +748,7 @@ class SeekRelay:
             attempts=tuple(attempts),
             providers=tuple(served),
             batch_error=batch_error,
+            llm_options=self._llm_options,
         )
 
     # ------------------------------------------------------------------ internals
