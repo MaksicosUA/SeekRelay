@@ -322,9 +322,9 @@ src/seekrelay/
   as `%D0%...` and a Cyrillic host in punycode. Zero-width joiners and variation selectors are
   removed, which also affects Persian text and emoji sequences.
 
-### Live check (October 2026)
+### Live check
 
-**SearXNG.** About 100 real requests against the private instance from `deploy/searxng`. Every
+**SearXNG** (October 2026). About 100 real requests against the private instance from `deploy/searxng`. Every
 assumption the SearXNG provider makes held: response fields and types, HTTP 400 for
 invalid language codes (which the language fix avoids), `site:a OR site:b` filters
 (28 of 28 results on the requested domains) and punycode filters for internationalised
@@ -342,7 +342,7 @@ domains (30 of 30). Measured on one machine:
 A private SearXNG suits scheduled jobs and occasional lookups better than heavy traffic;
 keep a paid provider behind it.
 
-**Tavily.** About 30 real requests on the free plan. Response fields, language codes, domain
+**Tavily** (October 2026). About 30 real requests on the free plan. Response fields, language codes, domain
 filters (10 of 10 results on the requested domains, punycode included), extraction and the
 fallback after a bad key all worked.
 
@@ -357,7 +357,19 @@ A second run of about 30 requests with the built package, after the security cha
 showed the same behaviour: search 1.1-3.5 s, median 2.1 s.
 
 Tavily accepted a query with an e-mail address, so rely on `PIIGuard` rather than on
-provider-side checks. Full results and how to reproduce them:
+provider-side checks.
+
+**Provider `local`** (December 2026). 20 public pages, read by `local`, by Tavily and by
+`local` with Tavily behind it:
+
+| | |
+|---|---|
+| Pages from `local` alone | 14 of 20 (5 answered 403, 1 refused by robots.txt), 0 credits |
+| Pages from `local` then Tavily | 17 of 20: 14 from `local`, 3 from Tavily, 1 credit |
+| Articles and documentation | nearly all of `local`'s words are in Tavily's text as well; Tavily's is longer (menus, link lists, references) |
+| Front pages that are lists of links | little main text from `local`; Tavily returns the lists |
+
+Full results and how to reproduce them:
 [docs/LIVE_CHECK.md](https://github.com/MaksicosUA/SeekRelay/blob/main/docs/LIVE_CHECK.md).
 
 ## License

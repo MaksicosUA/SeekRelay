@@ -307,3 +307,70 @@ existing `deploy/searxng`.
   them; `docs/DEPLOY_SEARXNG.md` says how to turn them on.
 - **Bursts.** After about 10 requests in a few minutes `brave` answered "too many requests"
   and `duckduckgo` asked for a CAPTCHA, as in October; `google cse` kept answering.
+
+## Run of 2026-12-16: provider `local` and Tavily extract, before the 0.5.0 release
+
+| | |
+|---|---|
+| Client | SeekRelay at commit `7f83eeb` (an earlier run at `33a6ff5`, before the masking change below), Python 3.12, extra `extract` |
+| Pages | 20 public URLs: Wikipedia (English, Ukrainian), documentation (Python, MDN, RFC 9110, PyPI, GitHub), arXiv, news front pages (BBC, The Guardian, Reuters, The New York Times, The Economist), Hacker News, gov.uk, dou.ua, a blog, Stack Overflow, Real Python, example.com |
+| Runs | `local` alone, `local` with links and images, Tavily alone, `local` then Tavily; markdown, default settings otherwise |
+| Volume | 10 Tavily credits over both runs (4 for each Tavily-alone run of 17 pages, 1 for each run of `local` then Tavily) |
+
+### What came back
+
+| | `local` alone | Tavily alone | `local` then Tavily |
+|---|---|---|---|
+| Pages | 14 of 20 | 17 of 20 | 17 of 20: 14 from `local`, 3 from Tavily |
+| Failures | `http_403` 5, `robots_disallowed` 1 (Reuters) | 3, Tavily's message `Validation Error: Invalid URL format` (The Guardian, Reuters, The New York Times) | The Guardian and The New York Times (Tavily's message after `local`'s `http_403`), Reuters `robots_disallowed` (not handed on) |
+| Time for 20 URLs | 4.3 s (14.5 s in the first run) | 2.8 s | 2.6 s |
+| Credits | 0 | 4 | 1 |
+
+### Text compared with Tavily's
+
+Share of the words (three letters or more, case ignored) of one text found in the other:
+
+| Page | `local` characters | Tavily characters | Tavily's words in `local` | `local`'s words in Tavily |
+|---|---|---|---|---|
+| Wikipedia "River" | 46,103 | 154,720 | 0.48 | 1.00 |
+| Wikipedia "Київ" | 132,992 | 128,798 | 0.98 | 1.00 |
+| Python docs, asyncio tasks | 45,246 | 56,849 | 0.93 | 0.97 |
+| RFC 9110 | 5,940 | 6,400 | 0.96 | 0.84 |
+| arXiv abstract | 4,279 | 4,097 | 0.83 | 1.00 |
+| GitHub repository | 3,534 | 4,213 | 0.93 | 0.98 |
+| gov.uk section | 3,019 | 4,233 | 0.58 | 0.99 |
+| PyPI project | 6,791 | 31,914 | 0.61 | 0.75 |
+| MDN, status 404 | 2,515 | 10,420 | 0.28 | 0.99 |
+| Cloudflare blog front page | 4,168 | 547 | 0.64 | 0.10 |
+| Hacker News front page | 3,826 | 14,324 | 0.19 | 0.24 |
+| BBC News front page | 694 | 7,912 | 0.03 | 0.31 |
+| dou.ua front page | 1,724 | 13,702 | 0.05 | 0.26 |
+| example.com | 179 | 958 | 0.17 | 1.00 |
+
+- On articles and documentation `local` returns the main text, and nearly all of it is in
+  Tavily's text as well. Tavily's text is longer because it keeps menus, link lists and, on
+  Wikipedia, the references.
+- Front pages that are lists of links (BBC, dou.ua, Hacker News) give little main text to
+  `local`; Tavily returns the lists.
+- Sites that answer 403 to a plain HTTP client (Stack Overflow, Real Python, The Economist)
+  came back through Tavily.
+
+### Masking
+
+| Run | Labels in the 14 pages of `local`, links and images on | Labels in Tavily's 17 pages |
+|---|---|---|
+| Rules of the query guard (`33a6ff5`) | 284 `[PHONE]` (links and images off: 20 `[PHONE]`, 2 `[CARD]`) | 111 `[PHONE]`, 3 `[EMAIL]`, 1 `[CARD]` |
+| Rules for pages (`7f83eeb`) | 1 `[PHONE]` (a number range `30000-35000`), also with links and images off | 3 `[PHONE]`, 3 `[EMAIL]` |
+
+With the query rules, ISBNs, web archive dates and file names inside link addresses, lists of
+footnote numbers and a row of calendar days were masked. *Changed after this run:* page masking
+leaves numbers inside web addresses, ISBNs and ISSNs, runs with more than one single-digit
+group, and card numbers in groups shorter than four digits ([EXTRACTION.md](EXTRACTION.md#masking-personal-data)).
+
+### Findings
+
+- **Image addresses.** Found in review before this run: trafilatura takes an image's address
+  from `data-src`, `srcset` and similar attributes before `src`, so a `javascript:` address
+  there passed the check on `src`. *Fixed:* the address written into the text is checked.
+- **Tavily refuses some news sites** with `Validation Error: Invalid URL format` for a valid
+  URL; the message is Tavily's own and is returned as the page's error.
