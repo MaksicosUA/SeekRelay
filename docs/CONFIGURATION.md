@@ -19,10 +19,9 @@ and `from_env(**overrides)` win over the environment.
 | `SEEKRELAY_EXTRACT_LINKS` | `false` | `local`: `true` keeps links as `[text](url)` in markdown; otherwise a link keeps its text |
 | `SEEKRELAY_EXTRACT_IMAGES` | `false` | `local`: `true` keeps images as `![alt](src)` in markdown; otherwise they are left out |
 | `SEEKRELAY_EXTRACT_UNSAFE_URLS` | `false` | `local`: `true` keeps links and images with `javascript:`, `data:`, `file:` and other non-web addresses (dangerous to render) |
-| `SEEKRELAY_LLM_IMAGES` | `false` | `to_llm_context()` and `--format llm`: `true` keeps markdown images as `![alt](src)`; by default they become `[image: alt]` ([EXTRACTION.md](EXTRACTION.md#text-for-a-model-to_llm_context)) |
+| `SEEKRELAY_LLM_IMAGES` | `false` | `to_llm_context()` and `--format llm`: `true` keeps markdown images as `![alt](src)`; by default they become `[image: alt]` ([EXTRACTION.md](EXTRACTION.md#to_llm_context)) |
 | `SEEKRELAY_LLM_LINKS` | `rewrite` | `to_llm_context()` and `--format llm`: `rewrite` turns links into `text (url)`, `text` keeps the text only (and the address of `mailto:`/`tel:` links), `keep` leaves `[text](url)` |
-| `SEEKRELAY_REDACT_PII` | `false` | `true` masks e-mail addresses, cards, IBANs, secrets and tax numbers in the pages and results the library returns (`[EMAIL]`, `[CARD]`, ...), for every provider ([EXTRACTION.md](EXTRACTION.md#masking-personal-data)) |
-| `SEEKRELAY_REDACT_PHONES` | `false` | `true` masks phone numbers too (`[PHONE]`); only with `SEEKRELAY_REDACT_PII=true` |
+| `SEEKRELAY_ALLOW_PII` | `false` | `false` masks e-mail addresses, cards, IBANs, secrets, tax numbers and phone numbers in the returned pages and search results (`[EMAIL]`, `[CARD]`, ...), for every provider; `true` returns the text as it is ([EXTRACTION.md](EXTRACTION.md#masking-personal-data)) |
 | `TAVILY_API_KEY` | - | Enables Tavily |
 | `TAVILY_INCLUDE_ANSWER` | `false` | Ask Tavily for a short generated answer (`response.answer`) |
 | `BRAVE_API_KEY` | - | Enables Brave. `BRAVE_SEARCH_API_KEY` is accepted as an alias |
@@ -113,8 +112,7 @@ code `2`, as it does `--env-file ""`.
 | `quota_reset_day` | `1` | Day of the month (1-28, 00:00 UTC) the quotas start over. Processes sharing `cache_path` need the same day; with different days each one starts the count over whenever another one writes (a `WARNING` says so once) |
 | `llm_images` | `False` | Default for `to_llm_context(images=)` of the responses this relay returns: `True` keeps markdown images, `False` turns them into `[image: alt]` (`SEEKRELAY_LLM_IMAGES`) |
 | `llm_links` | `"rewrite"` | Default for `to_llm_context(links=)`: `"rewrite"`, `"text"` or `"keep"` (`SEEKRELAY_LLM_LINKS`) |
-| `redact_pii` | `False` | Mask personal data and secrets in the pages and results this relay returns (`SEEKRELAY_REDACT_PII`) |
-| `redact_phones` | `False` | With `redact_pii`, mask phone numbers too (`SEEKRELAY_REDACT_PHONES`) |
+| `allow_pii` | `False` | `False` masks personal data and secrets in the pages and search results this relay returns; `True` returns them as they are (`SEEKRELAY_ALLOW_PII`) |
 | `quota_stop` | `True` | Skip a provider whose quota is used up until the next period; `False` only counts and warns |
 
 ### `RetryPolicy`

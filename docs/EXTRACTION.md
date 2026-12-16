@@ -146,22 +146,20 @@ text = re.sub(r"(?<!!)\[([^\]]*)\]\([^)]*\)", r"\1", text)  # links to their tex
 
 Simpler still is to set the switch in the configuration and get the text you want directly.
 
-## Text for a model: `to_llm_context()`
+## `to_llm_context()`
 
-`content` stays exactly as described above. The text that `to_llm_context()` gives a model
-is changed further, for pages from any provider (Tavily's markdown has links and images
-too) and for search results (`snippet`, `raw_content`, Tavily's `answer` and titles):
+`content` stays exactly as described above. `to_llm_context()` returns one text block for
+the pages (any provider: Tavily's markdown has links and images too) and for search results
+(`snippet`, `raw_content`, Tavily's `answer` and titles), with these changes:
 
-- **Images** become `[image: alt]` (`[image]` without alt text). A model can copy
-  `![x](https://site/?q=secret)` into its answer, and an interface that renders markdown
-  fetches the image by itself and sends the data in its address. Without the address there
-  is nothing to fetch; the alt text keeps what the image shows.
+- **Images** become `[image: alt]` (`[image]` without alt text). The alt text stays, the
+  address goes (if the text is shown by something that renders markdown, an image is fetched
+  by itself, and its address can carry data).
 - **Links** become `text (url)`, with the URL percent-encoded like every other URL in the
-  block. A link can no longer hide its address behind harmless text, and a rendered answer
-  shows where it leads.
+  block: the address stands next to the text.
 - What still looks like markdown after this, for example a link nested deeper than the
-  rules read, is broken up so that it does not render: `![` becomes `! [` (unless images are
-  kept) and `](` becomes `] (` (unless links are kept).
+  rules read, is broken up: `![` becomes `! [` (unless images are kept) and `](` becomes
+  `] (` (unless links are kept).
 
 Settings, for the library and the CLI (`--format llm`):
 
@@ -170,38 +168,40 @@ Settings, for the library and the CLI (`--format llm`):
 | `SEEKRELAY_LLM_IMAGES` | `false` | `true` keeps images as `![alt](src)` |
 | `SEEKRELAY_LLM_LINKS` | `rewrite` | `rewrite`: `text (url)`; `text`: the link text only; `keep`: `[text](url)` as it came |
 
-With `text`, an e-mail or phone link still shows its address, because it is the information
-itself: `[Write to us](mailto:info@example.com)` becomes `Write to us (info@example.com)`,
-`[Call](tel:+380441234567)` becomes `Call (+380441234567)`. Other addresses are dropped.
+With `text`, an e-mail or phone link keeps its address, because the address is the
+information itself: `[Write to us](mailto:info@example.com)` becomes
+`Write to us (info@example.com)`, `[Call](tel:+380441234567)` becomes `Call (+380441234567)`.
+Other addresses are dropped. (The addresses themselves are masked unless
+`SEEKRELAY_ALLOW_PII=true`, see [Masking personal data](#masking-personal-data).)
 
 The same choice per call: `response.to_llm_context(images=True, links="text")`. An argument
 that is not given takes the value from the configuration of the `SeekRelay` that returned the
 response (`SeekRelay.from_env()`, `SeekRelay(llm_images=, llm_links=)`), else the defaults.
 
-Only the text that reaches the model is rewritten, at most `max_chars_per_page` characters of
-each page, so a large page costs no more time than a small one. Everything else in the block
-stays: invisible characters removed, lookalikes made ASCII, all text escaped, the whole block
-marked untrusted ([SECURITY.md](SECURITY.md#prompt-injection-guidance-for-agent-builders)).
-`images=True` or `links="keep"` are for interfaces that do not render markdown, or for your
-own processing; do not render such text.
+Only the part of each page that goes into the block is rewritten, at most
+`max_chars_per_page` characters, so a large page costs no more time than a small one.
+Everything else in the block stays: invisible characters removed, lookalikes made ASCII, all
+text escaped, the whole block marked untrusted
+([SECURITY.md](SECURITY.md#prompt-injection-guidance-for-agent-builders)). With `images=True`
+or `links="keep"` the markdown comes as it was on the page.
 
 ## Masking personal data
 
-Off by default. Two switches, nothing to list:
+On by default. E-mail addresses, payment card numbers, IBANs, secrets (API keys, tokens,
+passwords), Ukrainian tax numbers and phone numbers in the returned pages and search results
+are replaced with `[EMAIL]`, `[CARD]`, `[IBAN]`, `[SECRET]`, `[TAX_ID]`, `[PHONE]`.
+`SEEKRELAY_ALLOW_PII=true` (`SeekRelay(allow_pii=True)`) returns the text as it is.
 
-| Setting | Default | With `true` |
+| Setting | Default | Values |
 |---|---|---|
-| `SEEKRELAY_REDACT_PII` | `false` | e-mail addresses, payment cards, IBANs, secrets (API keys, tokens, passwords) and Ukrainian tax numbers become `[EMAIL]`, `[CARD]`, `[IBAN]`, `[SECRET]`, `[TAX_ID]` |
-| `SEEKRELAY_REDACT_PHONES` | `false` | phone numbers become `[PHONE]` too; only together with `SEEKRELAY_REDACT_PII=true` |
+| `SEEKRELAY_ALLOW_PII` | `false` | `false`: personal data is masked; `true`: the text is returned as it is |
 
-Also `SeekRelay(redact_pii=True, redact_phones=True)`. Phones have their own switch because
-the rule also takes version numbers and years for phone numbers.
+Masked fields:
 
-The data the library returns is masked, not only the text for a model: what your code reads
-is already clean, and so is everything built from it, `to_llm_context()` included.
+- pages (`extract`, any provider): `content`, `title`, `description` and `outline`;
+- search results (any provider): `title`, `snippet`, `raw_content` and Tavily's `answer`.
 
-- Pages (`extract`, any provider): `content`, `title`, `description` and `outline`.
-- Search results (any provider): `title`, `snippet`, `raw_content` and Tavily's `answer`.
+Everything built from them, `to_llm_context()` included, has the masked text.
 
 ```markdown
 Write to [EMAIL] or call [PHONE]. Card for donations: [CARD].
@@ -212,18 +212,19 @@ applied to the text as it is, after invisible characters are removed from it (th
 an address so that no rule sees it). An e-mail address is replaced whole, domain included; of a
 `password=...` only the value is.
 
-It is a seatbelt, not a DLP system:
+What the masking does not do:
 
 - names, postal addresses, passport and other ID numbers are not found;
 - spellings that only the query guard's normalisation reveals stay: `info [at] example [dot] com`
   with spaces, full-width digits, percent-encoded or base64-encoded values;
-- a number that passes a card check (an order number, for example) is masked as `[CARD]`;
+- the phone rule also takes some long numbers for phones (a row of years, an order number), and
+  a number that passes a card check is masked as `[CARD]`;
 - `content_sha256` is the hash of the masked text.
 
 The masking is linear in the text: about 20 ms for a long article (45,000 characters) and
-200 ms for 500 KB of text; large pages are masked outside the event loop. With both switches
-off it costs nothing. If you need it for your own text, `PIIGuard().redact(text)` (with
-`PIIGuard(detect_phones=True)` for phones) returns the same result.
+200 ms for 500 KB of text; large pages are masked outside the event loop.
+`PIIGuard(detect_phones=True).redact(text)` masks any text the same way (`PIIGuard().redact`
+leaves phone numbers, like the query guard).
 
 ## robots.txt
 

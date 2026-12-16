@@ -33,7 +33,7 @@ out of quota.
   provider itself (quota, bad key, outage) move the call on.
 - **Personal data stays in the process.** The PII guard is on by default and refuses queries,
   domain filters and URLs with e-mails, card numbers, IBANs or secrets before any request.
-  On request, the same data found in pages and results is masked (`[EMAIL]`, `[CARD]`, ...).
+  The same data in returned pages and results is masked by default (`[EMAIL]`, `[CARD]`, ...).
 - **Output that is safe to give a model.** `to_llm_context()` removes invisible characters,
   escapes all web text, turns markdown images into `[image: alt]` and links into
   `text (url)`, and marks it all as untrusted.

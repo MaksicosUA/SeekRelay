@@ -6,17 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Personal data in returned pages and search results is masked by default, for every
+  provider: e-mail addresses, card numbers, IBANs, secrets, Ukrainian tax numbers and phone
+  numbers become `[EMAIL]`, `[CARD]`, `[IBAN]`, `[SECRET]`, `[TAX_ID]`, `[PHONE]` in pages
+  (`content`, `title`, `description`, `outline`) and results (`title`, `snippet`,
+  `raw_content`, `answer`). `SEEKRELAY_ALLOW_PII=true` (`SeekRelay(allow_pii=True)`) returns
+  the text as it is, as 0.4.1 did. `PIIGuard.redact(text)` masks any text the same way.
+
 ### Added
-- Masking of personal data in what the library returns, off by default:
-  `SEEKRELAY_REDACT_PII=true` (`SeekRelay(redact_pii=True)`) replaces e-mail addresses, card
-  numbers, IBANs, secrets and Ukrainian tax numbers in pages (`content`, `title`,
-  `description`, `outline`) and search results (`title`, `snippet`, `raw_content`, `answer`)
-  with `[EMAIL]`, `[CARD]`, `[IBAN]`, `[SECRET]`, `[TAX_ID]`, for every provider;
-  `SEEKRELAY_REDACT_PHONES=true` adds `[PHONE]`. `PIIGuard.redact(text)` does the same for any
-  text.
-- `to_llm_context()` no longer passes markdown images and links to a model as they came, for
-  pages from any provider and for search results: an image becomes `[image: alt]`, so a
-  renderer has nothing to fetch, and a link becomes `text (url)` with the URL percent-encoded.
+- `to_llm_context()` rewrites markdown images and links, for pages from any provider and for
+  search results: an image becomes `[image: alt]` (its address goes), and a link becomes
+  `text (url)` with the URL percent-encoded.
   Markdown left after that is broken up (`![` -> `! [`, `](` -> `] (`). `SEEKRELAY_LLM_IMAGES`
   (`false`) and `SEEKRELAY_LLM_LINKS` (`rewrite`, `text`, `keep`), also
   `SeekRelay(llm_images=, llm_links=)`, `to_llm_context(images=, links=)` and the CLI flags
